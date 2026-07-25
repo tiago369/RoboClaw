@@ -238,12 +238,12 @@ class MockMemory:
         self.stored: list[dict] = []
         self.retrieved: list[str] = []
 
-    def store(self, subtask, outcome, env_state):
-        self.stored.append({"subtask": subtask, "outcome": outcome})
+    def store(self, subtask, outcome, env_state, kind="task"):
+        self.stored.append({"subtask": subtask, "outcome": outcome, "kind": kind})
 
-    def retrieve(self, query, top_k=3, as_context_string=False):
+    def retrieve(self, query, top_k=3, as_context_string=False, kind="task"):
         self.retrieved.append(query)
-        return "No relevant past robotic experience found." if as_context_string else []
+        return "" if as_context_string else []
 
 
 class MockToolRegistry:

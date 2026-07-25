@@ -53,6 +53,11 @@ class MockSpotService:
 
     def _ensure_ready(self): pass
 
+    def get_camera_jpeg_b64(self, quality: int = 80) -> str | None:
+        if self._fail_at == "camera_capture":
+            return None
+        return "ZmFrZS1qcGVn"  # base64("fake-jpeg")
+
     async def segment_object(self, object_name: str, timeout_s: float = 10.0) -> str:
         self.calls.append("segment_object")
         if self._fail_at == "segment":
@@ -350,6 +355,37 @@ async def test_perception_unknown_action():
     r = await SpotPerceptionTool(MockSpotService()).execute(action="lidar_scan")
     assert "Erro" in r or "Error" in r
     print("✓ spot_perception: ação inválida → erro")
+
+async def test_perception_verify_scene_returns_multimodal_result():
+    svc = MockSpotService()
+    perc = SpotPerceptionTool(svc)
+    r = await perc.execute(action="verify_scene")
+    assert isinstance(r, list)
+    assert r[0]["type"] == "text"
+    assert r[1]["type"] == "image_url"
+    assert r[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    print("✓ spot_perception: verify_scene — retorna imagem multimodal")
+
+async def test_perception_verify_scene_no_frame_available():
+    svc = MockSpotService(fail_at="camera_capture")
+    perc = SpotPerceptionTool(svc)
+    r = await perc.execute(action="verify_scene")
+    assert isinstance(r, str)
+    assert "Erro" in r or "error" in r.lower()
+    print("✓ spot_perception: verify_scene — sem frame disponível → erro")
+
+async def test_verify_scene_result_not_corrupted_by_memory_context():
+    svc = MockSpotService()
+
+    class _MemWithContext(MockMemory):
+        def retrieve(self, query, top_k=3, as_context_string=False, kind="task"):
+            self.retrieved.append(query)
+            return "some relevant past experience" if as_context_string else []
+
+    perc = SpotPerceptionTool(svc, episode_memory=_MemWithContext())
+    r = await perc.execute(action="verify_scene")
+    assert isinstance(r, list)  # not corrupted into a string by memory-context concatenation
+    print("✓ spot_perception: verify_scene — resultado multimodal intacto mesmo com memória disponível")
 
 # ---------------------------------------------------------------------------
 # Testes: integração memória + factory

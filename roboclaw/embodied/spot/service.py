@@ -18,6 +18,8 @@ import json
 import threading
 from typing import Any
 
+from roboclaw.embodied.spot.failures import FailureCategory
+
 
 class SpotServiceError(Exception):
     pass
@@ -135,6 +137,19 @@ class SpotService:
     def _arm_status_cb(self, msg: Any) -> None:
         status = msg.data.upper()
         self._arm_success = "SUCCESS" in status
+
+    def get_camera_jpeg_b64(self, quality: int = 80) -> str | None:
+        """
+        Codifica o último frame RGB da câmera hand como JPEG base64, para
+        verificação visual de tarefa pelo LLM (thesis S3.6.1). Retorna None
+        se ainda não houver frame ou o encoding não for suportado — não é
+        um erro, apenas "sem imagem disponível ainda".
+        """
+        with self._cam_lock:
+            img = self._latest_rgb
+        if img is None:
+            return None
+        return _encode_rgb_jpeg_b64(img, quality=quality)
         self._arm_done_event.set()
 
     # ------------------------------------------------------------------
@@ -166,6 +181,7 @@ class SpotService:
         if not all([rgb, depth, k]):
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.IMAGE_CAPTURE,
                 "error": "Dados de câmera não disponíveis. Verifique os tópicos "
                          "/camera/hand/image_raw, /depth/hand/image_raw e "
                          "/camera/hand/camera_info.",
@@ -174,6 +190,7 @@ class SpotService:
         if not self._seg_client.wait_for_service(timeout_sec=timeout_s):
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.TIMEOUT,
                 "error": f"tree_d_segment_service não respondeu em {timeout_s}s",
             })
 
@@ -191,11 +208,15 @@ class SpotService:
             future = self._seg_client.call_async(req)
             res = await self._await_future(future, timeout_s)
         except asyncio.TimeoutError:
-            return json.dumps({"status": "error", "error": "segment_object timed out"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "segment_object timed out",
+            })
 
         if not res.segmented_points or res.segmented_points.width == 0:
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.SEGMENTATION,
                 "error": f"Objeto '{object_name}' não encontrado ou nenhum ponto segmentado.",
             })
 
@@ -226,12 +247,14 @@ class SpotService:
         if not hasattr(self, "_last_segmented_points") or self._last_segmented_points is None:
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.GRASP_PROCESSING,
                 "error": "Nenhuma PointCloud2 disponível. Execute segment_object() primeiro.",
             })
 
         if not self._grasp_client.wait_for_service(timeout_sec=timeout_s):
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.TIMEOUT,
                 "error": f"contact_graspnet_service não respondeu em {timeout_s}s",
             })
 
@@ -243,11 +266,15 @@ class SpotService:
             future = self._grasp_client.call_async(req)
             res = await self._await_future(future, timeout_s)
         except asyncio.TimeoutError:
-            return json.dumps({"status": "error", "error": "generate_grasps timed out"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "generate_grasps timed out",
+            })
 
         if not res.grasp_poses.poses:
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.GRASP_PROCESSING,
                 "error": "Nenhuma pose de grasp gerada pelo Contact GraspNet.",
             })
 
@@ -293,12 +320,14 @@ class SpotService:
         if not hasattr(self, "_last_grasp_poses") or self._last_grasp_poses is None:
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.PLANNING,
                 "error": "Nenhuma PoseArray disponível. Execute generate_grasps() primeiro.",
             })
 
         if not self._curobo_client.wait_for_service(timeout_sec=timeout_s):
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.TIMEOUT,
                 "error": f"cu_robo_service não respondeu em {timeout_s}s",
             })
 
@@ -310,11 +339,15 @@ class SpotService:
             future = self._curobo_client.call_async(req)
             res = await self._await_future(future, timeout_s)
         except asyncio.TimeoutError:
-            return json.dumps({"status": "error", "error": "plan_trajectory timed out"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "plan_trajectory timed out",
+            })
 
         if not res.success:
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.PLANNING,
                 "error": "cuRobo não encontrou trajetória válida para nenhuma das poses.",
             })
 
@@ -352,12 +385,14 @@ class SpotService:
         if not hasattr(self, "_last_target_pose") or self._last_target_pose is None:
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.PLANNING,
                 "error": "Nenhuma target_pose disponível. Execute plan_trajectory() primeiro.",
             })
 
         if not self._grasping_client.wait_for_service(timeout_sec=timeout_s):
             return json.dumps({
                 "status": "error",
+                "failure_category": FailureCategory.TIMEOUT,
                 "error": f"grasping_service não respondeu em {timeout_s}s",
             })
 
@@ -372,15 +407,21 @@ class SpotService:
         g_cmd.max_effort = 10.0
         req.gripper_command = g_cmd
 
+        action_category = FailureCategory.GRASP if close_gripper else FailureCategory.PLACE
+
         try:
             future = self._grasping_client.call_async(req)
             res = await self._await_future(future, timeout_s)
         except asyncio.TimeoutError:
-            return json.dumps({"status": "error", "error": "execute_grasp timed out"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "execute_grasp timed out",
+            })
 
         if not res.success:
             return json.dumps({
                 "status": "error",
+                "failure_category": action_category,
                 "error": "Execução falhou — verifique o arm controller e o gripper.",
             })
 
@@ -398,7 +439,10 @@ class SpotService:
         self._ensure_ready()
 
         if not self._grasping_client.wait_for_service(timeout_sec=timeout_s):
-            return json.dumps({"status": "error", "error": "grasping_service indisponível"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "grasping_service indisponível",
+            })
 
         from control_msgs.msg import GripperCommand
         from geometry_msgs.msg import PoseStamped
@@ -422,23 +466,29 @@ class SpotService:
             future = self._grasping_client.call_async(req)
             res = await self._await_future(future, timeout_s)
         except asyncio.TimeoutError:
-            return json.dumps({"status": "error", "error": "move_to_home timed out"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "move_to_home timed out",
+            })
 
         return json.dumps({
             "status": "ok" if res.success else "error",
             "action": "move_to_home",
-            **({"error": "Falha ao mover para home"} if not res.success else {}),
+            **({"failure_category": FailureCategory.PLANNING,
+                "error": "Falha ao mover para home"} if not res.success else {}),
         })
 
     async def open_gripper(self, timeout_s: float = 5.0) -> str:
         """Abre o gripper via /open_gripper (std_srvs/Trigger)."""
         self._ensure_ready()
-        return await self._call_trigger(self._open_gripper_client, "open_gripper", timeout_s)
+        return await self._call_trigger(
+            self._open_gripper_client, "open_gripper", timeout_s, FailureCategory.PLACE)
 
     async def close_gripper(self, timeout_s: float = 5.0) -> str:
         """Fecha o gripper via /close_gripper (std_srvs/Trigger)."""
         self._ensure_ready()
-        return await self._call_trigger(self._close_gripper_client, "close_gripper", timeout_s)
+        return await self._call_trigger(
+            self._close_gripper_client, "close_gripper", timeout_s, FailureCategory.GRASP)
 
     # ------------------------------------------------------------------
     # Base móvel
@@ -479,11 +529,17 @@ class SpotService:
             from nav2_msgs.action import NavigateToPose as Nav2Goal
             from rclpy.action import ActionClient
         except ImportError:
-            return json.dumps({"status": "error", "error": "nav2_msgs não disponível"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "nav2_msgs não disponível",
+            })
 
         client = ActionClient(self._node, Nav2Goal, "/navigate_to_pose")
         if not client.wait_for_server(timeout_sec=5.0):
-            return json.dumps({"status": "error", "error": "Nav2 não disponível"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "Nav2 não disponível",
+            })
 
         goal = Nav2Goal.Goal()
         goal.pose.header.frame_id = frame_id
@@ -497,7 +553,10 @@ class SpotService:
             future = client.send_goal_async(goal)
             await self._await_future(future, timeout_s)
         except asyncio.TimeoutError:
-            return json.dumps({"status": "error", "error": f"Navegação timeout após {timeout_s}s"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": f"Navegação timeout após {timeout_s}s",
+            })
 
         return json.dumps({"status": "ok", "action": "navigate_to_pose",
                            "target": {"x": x, "y": y, "yaw_deg": yaw_deg}})
@@ -556,9 +615,13 @@ class SpotService:
         if isinstance(msg, Twist):
             publisher.publish(Twist())
 
-    async def _call_trigger(self, client: Any, label: str, timeout_s: float) -> str:
+    async def _call_trigger(self, client: Any, label: str, timeout_s: float,
+                             category: str) -> str:
         if not client.wait_for_service(timeout_sec=timeout_s):
-            return json.dumps({"status": "error", "error": f"{label} service não disponível"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": f"{label} service não disponível",
+            })
         from std_srvs.srv import Trigger
         try:
             future = client.call_async(Trigger.Request())
@@ -566,10 +629,14 @@ class SpotService:
             return json.dumps({
                 "status": "ok" if res.success else "error",
                 "action": label,
-                **({"error": res.message} if not res.success else {"message": res.message}),
+                **({"failure_category": category, "error": res.message}
+                   if not res.success else {"message": res.message}),
             })
         except asyncio.TimeoutError:
-            return json.dumps({"status": "error", "error": f"{label} timed out"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": f"{label} timed out",
+            })
 
     def shutdown(self) -> None:
         if self._executor:
@@ -590,7 +657,10 @@ class SpotService:
         """
         self._ensure_ready()
         if not self._grasping_client.wait_for_service(timeout_sec=timeout_s):
-            return json.dumps({"status": "error", "error": "grasping_service indisponível"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "grasping_service indisponível",
+            })
 
         from control_msgs.msg import GripperCommand
         from geometry_msgs.msg import PoseStamped
@@ -618,13 +688,17 @@ class SpotService:
             future = self._grasping_client.call_async(req)
             res = await self._await_future(future, timeout_s)
         except asyncio.TimeoutError:
-            return json.dumps({"status": "error", "error": "move_arm_to_observe timed out"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "move_arm_to_observe timed out",
+            })
 
         return json.dumps({
             "status": "ok" if res.success else "error",
             "action": "move_arm_to_observe",
             "pose": "observe",
-            **({"error": "Falha ao mover para pose de observação"} if not res.success else {}),
+            **({"failure_category": FailureCategory.PLANNING,
+                "error": "Falha ao mover para pose de observação"} if not res.success else {}),
         })
 
     async def move_arm_to_carry(self, timeout_s: float = 15.0) -> str:
@@ -635,7 +709,10 @@ class SpotService:
         """
         self._ensure_ready()
         if not self._grasping_client.wait_for_service(timeout_sec=timeout_s):
-            return json.dumps({"status": "error", "error": "grasping_service indisponível"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "grasping_service indisponível",
+            })
 
         from control_msgs.msg import GripperCommand
         from geometry_msgs.msg import PoseStamped
@@ -659,11 +736,56 @@ class SpotService:
             future = self._grasping_client.call_async(req)
             res = await self._await_future(future, timeout_s)
         except asyncio.TimeoutError:
-            return json.dumps({"status": "error", "error": "move_arm_to_carry timed out"})
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "move_arm_to_carry timed out",
+            })
 
         return json.dumps({
             "status": "ok" if res.success else "error",
             "action": "move_arm_to_carry",
             "pose": "carry",
-            **({"error": "Falha ao mover para pose de carry"} if not res.success else {}),
+            **({"failure_category": FailureCategory.PLANNING,
+                "error": "Falha ao mover para pose de carry"} if not res.success else {}),
         })
+
+
+# ---------------------------------------------------------------------------
+# Codificação de imagem — verificação visual de tarefa (thesis S3.6.1)
+# ---------------------------------------------------------------------------
+
+def _encode_rgb_jpeg_b64(img: Any, quality: int = 80) -> str | None:
+    """
+    Converte uma sensor_msgs/Image (RGB) em JPEG base64 para envio
+    multimodal ao LLM. Retorna None se o encoding não for suportado ou os
+    dados estiverem incompletos — não é um erro, apenas "sem imagem".
+    """
+    import base64
+
+    import cv2
+    import numpy as np
+
+    channels = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4, "mono8": 1}.get(img.encoding)
+    if channels is None or not img.data:
+        return None
+
+    arr = np.frombuffer(bytes(img.data), dtype=np.uint8)
+    try:
+        arr = arr.reshape((img.height, img.step))[:, : img.width * channels]
+        arr = arr.reshape((img.height, img.width, channels))
+    except ValueError:
+        return None
+
+    if img.encoding == "rgb8":
+        arr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    elif img.encoding == "rgba8":
+        arr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+    elif img.encoding == "mono8":
+        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    # bgr8 is already what cv2.imencode expects; bgra8 keeps its alpha channel,
+    # which cv2 also accepts for JPEG (dropped silently on encode).
+
+    ok, buf = cv2.imencode(".jpg", arr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        return None
+    return base64.b64encode(buf.tobytes()).decode()

@@ -23,6 +23,7 @@ import json
 from typing import Any
 
 from roboclaw.agent.tools.base import Tool
+from roboclaw.embodied.spot.failures import FailureCategory
 
 _BASE_ACTIONS = [
     "move_forward", "move_backward", "move_left", "move_right",
@@ -44,6 +45,7 @@ _ARM_ACTIONS = [
 
 _PERCEPTION_ACTIONS = [
     "camera_status",       # Verifica se câmera hand está publicando
+    "verify_scene",        # Verificação visual de tarefa: captura frame para o LLM julgar o resultado
 ]
 
 
@@ -59,7 +61,7 @@ class _SpotTool(Tool):
         self._svc = spot_service
         self._mem = episode_memory
 
-    async def execute(self, **kwargs: Any) -> str:
+    async def execute(self, **kwargs: Any) -> str | list:
         action = kwargs.get("action", "")
         if action not in self._valid_actions:
             return f"Erro: ação desconhecida '{action}' para {self.name}."
@@ -67,12 +69,14 @@ class _SpotTool(Tool):
         result = await self._execute_action(action, kwargs)
         return self._append_memory(result, mem_context)
 
-    async def _execute_action(self, action: str, kwargs: dict) -> str:
+    async def _execute_action(self, action: str, kwargs: dict) -> str | list:
         raise NotImplementedError
 
     @staticmethod
-    def _append_memory(result: str, mem_context: str) -> str:
-        if not mem_context:
+    def _append_memory(result: str | list, mem_context: str) -> str | list:
+        # Multimodal results (e.g. visual verification images) can't be
+        # string-concatenated — only text results get memory context appended.
+        if not mem_context or not isinstance(result, str):
             return result
         return f"{result}\n\n{mem_context}"
 
@@ -234,7 +238,11 @@ class SpotArmTool(_SpotTool):
             "Para pegar um objeto: use full_grasp_pipeline com o nome do objeto. "
             "Fases individuais: segment_object → generate_grasps → plan_trajectory → execute_grasp. "
             "Controle do gripper: open_gripper / close_gripper. "
-            "Retornar à posição segura: move_to_home."
+            "Retornar à posição segura: move_to_home. "
+            "Após um grasp/place, cada tool retornar 'ok' não garante que o "
+            "objeto foi de fato seguro ou posicionado corretamente — use "
+            "spot_perception(action=verify_scene) para confirmar visualmente "
+            "antes de reportar sucesso ao usuário."
         )
 
     @property
@@ -383,11 +391,15 @@ class SpotArmTool(_SpotTool):
 
 class SpotPerceptionTool(_SpotTool):
     """
-    Verifica o status das câmeras do Spot usadas no pipeline de grasp.
+    Verifica o status das câmeras do Spot e a verificação visual de tarefa.
 
-    Ação:
+    Ações:
       camera_status — verifica se RGB, depth e camera_info estão disponíveis
                       (necessário antes de segment_object)
+      verify_scene  — captura o frame atual da câmera hand para o LLM julgar
+                      visualmente se o objetivo da tarefa foi realmente
+                      alcançado, não apenas se cada tool reportou sucesso
+                      (thesis S3.6.1: tool-level success != task-level success)
     """
 
     _valid_actions = _PERCEPTION_ACTIONS
@@ -401,7 +413,11 @@ class SpotPerceptionTool(_SpotTool):
         return (
             "Verifica o status das câmeras do Spot usadas no pipeline de grasp. "
             "Use camera_status para confirmar que RGB, depth e camera_info estão "
-            "disponíveis antes de executar segment_object ou full_grasp_pipeline."
+            "disponíveis antes de executar segment_object ou full_grasp_pipeline. "
+            "Use verify_scene após um grasp/place para visualmente confirmar o "
+            "resultado antes de reportar sucesso ao usuário — cada tool retornar "
+            "'ok' não garante que o objeto foi de fato seguro/posicionado "
+            "corretamente (ele pode ter escorregado, por exemplo)."
         )
 
     @property
@@ -419,7 +435,10 @@ class SpotPerceptionTool(_SpotTool):
             "additionalProperties": False,
         }
 
-    async def _execute_action(self, action: str, kwargs: dict) -> str:
+    async def _execute_action(self, action: str, kwargs: dict) -> str | list:
+        if action == "verify_scene":
+            return await self._verify_scene()
+
         if action == "camera_status":
             result = await self._camera_status()
         else:
@@ -427,6 +446,26 @@ class SpotPerceptionTool(_SpotTool):
 
         self._store(action, result)
         return self._format_perception(action, result)
+
+    async def _verify_scene(self) -> str | list:
+        """Captura o frame atual para verificação visual de tarefa pelo LLM."""
+        self._svc._ensure_ready()
+        b64 = self._svc.get_camera_jpeg_b64()
+        if b64 is None:
+            return json.dumps({
+                "status": "error",
+                "failure_category": FailureCategory.IMAGE_CAPTURE,
+                "error": "Nenhum frame de câmera disponível para verificação visual.",
+            })
+        return [
+            {"type": "text", "text": (
+                "Current hand-camera view, captured for task-outcome verification. "
+                "Visually check whether the intended task objective was actually "
+                "achieved — not just whether each tool call reported success — "
+                "before telling the user the task succeeded."
+            )},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]
 
     async def _camera_status(self) -> str:
         """Verifica se os três streams de câmera estão disponíveis."""
