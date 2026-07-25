@@ -47,6 +47,7 @@ class AgentLoop:
     """
 
     _TOOL_RESULT_MAX_CHARS = 16_000
+    _TASK_FAILED_MARKER = "[TASK_STATUS: FAILED]"
 
     def __init__(
         self,
@@ -290,6 +291,45 @@ class AgentLoop:
 
         return final_content, tools_used, messages
 
+    async def _maybe_retry_failed_task(
+        self,
+        initial_messages: list[dict],
+        final_content: str | None,
+        on_progress: Callable[..., Awaitable[None]] | None,
+    ) -> str | None:
+        """External task-monitoring layer (thesis-style: main.md S3.6.2/S4.4.2).
+
+        If the agent's final response reports a failed physical task (see the
+        Embodied Task Failure & Recovery Policy in ContextBuilder), give it
+        exactly one more full attempt with failure context before the user
+        ever sees the failed attempt. This caps total task attempts at two,
+        same as the reference design. Not called a second time, so a repeat
+        failure on the retry is simply reported as-is.
+        """
+        if not final_content or self._TASK_FAILED_MARKER not in final_content:
+            return self._strip_failure_marker(final_content)
+
+        logger.info("Task failure reported by agent, retrying once with failure context")
+        retry_messages = [*initial_messages, {
+            "role": "user",
+            "content": (
+                "Your previous attempt at this task failed:\n\n"
+                f"{self._strip_failure_marker(final_content)}\n\n"
+                "This is your one additional full attempt at the SAME task. "
+                "Return to a safe/home position first if applicable, then "
+                "retry. If it fails again, stop, explain what happened, and "
+                "ask how to proceed."
+            ),
+        }]
+        retry_content, _, _ = await self._run_agent_loop(retry_messages, on_progress=on_progress)
+        return self._strip_failure_marker(retry_content)
+
+    @classmethod
+    def _strip_failure_marker(cls, content: str | None) -> str | None:
+        if not content:
+            return content
+        return content.replace(cls._TASK_FAILED_MARKER, "").rstrip()
+
     async def run(self) -> None:
         """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
         self._running = True
@@ -412,6 +452,7 @@ class AgentLoop:
                 current_message=msg.content, channel=channel, chat_id=chat_id,
             )
             final_content, _, all_msgs = await self._run_agent_loop(messages)
+            final_content = await self._maybe_retry_failed_task(messages, final_content, None)
             self._save_turn(session, all_msgs, 1 + len(history))
             self.sessions.save(session)
             self._schedule_background(self.memory_consolidator.maybe_consolidate_by_tokens(session))
@@ -474,6 +515,9 @@ class AgentLoop:
 
         final_content, _, all_msgs = await self._run_agent_loop(
             initial_messages, on_progress=on_progress or _bus_progress,
+        )
+        final_content = await self._maybe_retry_failed_task(
+            initial_messages, final_content, on_progress or _bus_progress,
         )
 
         if final_content is None:
