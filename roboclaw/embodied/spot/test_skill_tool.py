@@ -256,6 +256,78 @@ async def test_run_skill_stops_at_first_failure():
 
 
 # ---------------------------------------------------------------------------
+# Testes: run_skill parametrizado — gap 1, closing "no parameterization"
+# ---------------------------------------------------------------------------
+
+async def test_run_skill_substitutes_param_placeholder():
+    svc = MockSpotService()
+    lib = _tmp_lib()
+    skill_tool = SpotSkillTool(svc, skill_library=lib, tool_registry=_tool_registry(svc))
+    await skill_tool.execute(action="define_skill", name="ir N metros", steps=[
+        {"tool": "spot_base", "action": "move_forward", "kwargs": {"distance_m": "{dist}"}},
+    ])
+    r = await skill_tool.execute(action="run_skill", name="ir N metros", params={"dist": 3.5})
+    assert "sucesso" in r
+    print("✓ run_skill: espaço reservado \"{param}\" substituído pelo valor em params")
+
+async def test_run_skill_reusable_across_calls_with_different_params():
+    svc = MockSpotService()
+    lib = _tmp_lib()
+    skill_tool = SpotSkillTool(svc, skill_library=lib, tool_registry=_tool_registry(svc))
+    await skill_tool.execute(action="define_skill", name="navegar", steps=[
+        {"tool": "spot_base", "action": "navigate_to_pose", "kwargs": {"x": "{x}", "y": "{y}"}},
+    ])
+    r1 = await skill_tool.execute(action="run_skill", name="navegar", params={"x": 1.0, "y": 2.0})
+    r2 = await skill_tool.execute(action="run_skill", name="navegar", params={"x": 5.0, "y": -3.0})
+    assert "sucesso" in r1 and "sucesso" in r2
+    assert svc.calls == ["navigate_to_pose", "navigate_to_pose"]
+    print("✓ run_skill: mesma skill reutilizada com params diferentes em cada chamada")
+
+async def test_run_skill_missing_param_fails_before_any_step():
+    svc = MockSpotService()
+    lib = _tmp_lib()
+    skill_tool = SpotSkillTool(svc, skill_library=lib, tool_registry=_tool_registry(svc))
+    await skill_tool.execute(action="define_skill", name="precisa de param", steps=[
+        {"tool": "spot_base", "action": "move_forward", "kwargs": {"distance_m": "{dist}"}},
+        {"tool": "spot_arm", "action": "close_gripper"},
+    ])
+    r = await skill_tool.execute(action="run_skill", name="precisa de param")  # sem params
+    assert "Erro" in r and "dist" in r
+    assert svc.calls == []  # nenhum passo executou -- falha antes de qualquer ação física
+    print("✓ run_skill: parâmetro faltando -> erro antes de executar qualquer passo")
+
+async def test_run_skill_literal_kwargs_unaffected_by_params():
+    """Compatibilidade: uma skill sem espaços reservados continua funcionando
+    exatamente como antes, com ou sem params fornecido."""
+    svc = MockSpotService()
+    lib = _tmp_lib()
+    skill_tool = SpotSkillTool(svc, skill_library=lib, tool_registry=_tool_registry(svc))
+    await skill_tool.execute(action="define_skill", name="fixa", steps=[
+        {"tool": "spot_base", "action": "move_forward", "kwargs": {"distance_m": 1.0}},
+    ])
+    r = await skill_tool.execute(action="run_skill", name="fixa")
+    assert "sucesso" in r
+    print("✓ run_skill: skill sem parâmetros continua funcionando sem params")
+
+async def test_list_skills_shows_required_params():
+    svc = MockSpotService()
+    lib = _tmp_lib()
+    skill_tool = SpotSkillTool(svc, skill_library=lib, tool_registry=_tool_registry(svc))
+    await skill_tool.execute(action="define_skill", name="parametrizada", steps=[
+        {"tool": "spot_base", "action": "move_forward", "kwargs": {"distance_m": "{dist}"}},
+    ])
+    await skill_tool.execute(action="define_skill", name="fixa2", steps=[
+        {"tool": "spot_base", "action": "move_forward", "kwargs": {"distance_m": 1.0}},
+    ])
+    r = await skill_tool.execute(action="list_skills")
+    param_line = next(l for l in r.splitlines() if "parametrizada" in l)
+    fixed_line = next(l for l in r.splitlines() if "fixa2" in l)
+    assert "params: dist" in param_line
+    assert "params:" not in fixed_line
+    print("✓ list_skills: mostra os parâmetros exigidos só para skills parametrizadas")
+
+
+# ---------------------------------------------------------------------------
 # Testes: list_skills / delete_skill
 # ---------------------------------------------------------------------------
 
@@ -357,6 +429,11 @@ async def main():
         test_run_skill_dispatches_to_real_tools,
         test_run_skill_not_found,
         test_run_skill_stops_at_first_failure,
+        test_run_skill_substitutes_param_placeholder,
+        test_run_skill_reusable_across_calls_with_different_params,
+        test_run_skill_missing_param_fails_before_any_step,
+        test_run_skill_literal_kwargs_unaffected_by_params,
+        test_list_skills_shows_required_params,
         test_list_skills_empty_and_populated,
         test_delete_skill,
         test_skill_tool_schema_valid,

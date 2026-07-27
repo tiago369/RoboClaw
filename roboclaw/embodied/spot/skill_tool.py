@@ -18,16 +18,54 @@ Integração: SpotSkillTool não reimplementa despacho — ele segura instância
 já criadas dos outros quatro tools e chama `tool.execute(...)` diretamente,
 reusando toda a lógica de validação, memória e formatação que cada um já
 tem.
+
+Parametrização: um valor de kwargs no formato exato "{nome}" é um espaço
+reservado, substituído pelo `params` fornecido em run_skill — permite que
+uma mesma skill definida uma vez ("ir e pegar {object_name}") seja
+reutilizada para objetos/lugares diferentes em cada chamada, em vez de cada
+composição precisar ser redefinida do zero para cada alvo concreto.
 """
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from roboclaw.embodied.spot.skill_library import SkillLibrary, SkillStep
 from roboclaw.embodied.spot.tools import SpotTool
 
 _SKILL_ACTIONS = ["define_skill", "run_skill", "list_skills", "delete_skill"]
+
+_PARAM_RE = re.compile(r"^\{(\w+)\}$")
+
+
+def _required_params(steps: list[dict]) -> set[str]:
+    """Nomes de parâmetros referenciados por algum passo (valores no
+    formato exato "{nome}"). Pura — não depende de tools nem de params
+    de fato fornecidos, só inspeciona a definição da skill."""
+    names: set[str] = set()
+    for step in steps:
+        for value in step.get("kwargs", {}).values():
+            if isinstance(value, str):
+                m = _PARAM_RE.match(value)
+                if m:
+                    names.add(m.group(1))
+    return names
+
+
+def _resolve_kwargs(kwargs: dict, params: dict) -> dict:
+    """Substitui valores "{nome}" pelo correspondente em `params`. Valores
+    que não casam o padrão exato passam intactos — parametrização é opt-in
+    por valor, não por passo inteiro."""
+    resolved = {}
+    for key, value in kwargs.items():
+        if isinstance(value, str):
+            m = _PARAM_RE.match(value)
+            if m:
+                resolved[key] = params[m.group(1)]
+                continue
+        resolved[key] = value
+    return resolved
 
 
 class SpotSkillTool(SpotTool):
@@ -37,12 +75,18 @@ class SpotSkillTool(SpotTool):
 
     Ações:
       define_skill  — registra uma skill nomeada: name, steps (lista de
-                       {tool, action, kwargs}), description opcional.
-                       Cada passo é validado contra as ações conhecidas do
-                       tool alvo antes de salvar.
+                       {tool, action, kwargs}), description opcional. Um
+                       valor de kwargs "{nome}" vira um parâmetro da skill,
+                       preenchido em run_skill. Cada passo é validado
+                       contra as ações conhecidas do tool alvo antes de
+                       salvar.
       run_skill     — executa uma skill salva, passo a passo, na ordem
-                       definida. Para no primeiro passo que falhar.
-      list_skills   — lista as skills conhecidas com seus passos.
+                       definida, com params (opcional) para preencher os
+                       espaços reservados dos passos. Falha antes de
+                       executar qualquer passo se faltar algum parâmetro
+                       exigido. Para no primeiro passo que falhar.
+      list_skills   — lista as skills conhecidas, seus passos e os
+                       parâmetros que cada uma exige.
       delete_skill  — remove uma skill salva.
     """
 
@@ -71,8 +115,12 @@ class SpotSkillTool(SpotTool):
             "spot_location). Use define_skill quando uma tarefa útil não tem "
             "um tool dedicado, mas pode ser montada encadeando ações que já "
             "existem — a skill fica salva e reutilizável pelo nome depois. "
+            "Um valor de kwargs no formato \"{nome}\" vira um parâmetro "
+            "preenchido em run_skill via params, para reusar a mesma skill "
+            "com alvos diferentes (ex: 'ir e pegar {object_name}'). "
             "Use run_skill para executar uma skill salva, list_skills para "
-            "ver as disponíveis, delete_skill para remover."
+            "ver as disponíveis (com os parâmetros que cada uma exige), "
+            "delete_skill para remover."
         )
 
     @property
@@ -118,6 +166,14 @@ class SpotSkillTool(SpotTool):
                 "description": {
                     "type": "string",
                     "description": "Descrição opcional da skill (para define_skill).",
+                },
+                "params": {
+                    "type": "object",
+                    "description": (
+                        "Para run_skill: valores para os espaços reservados "
+                        "\"{nome}\" usados pelos passos da skill. Veja os "
+                        "parâmetros exigidos por uma skill em list_skills."
+                    ),
                 },
             },
             "required": ["action"],
@@ -182,10 +238,21 @@ class SpotSkillTool(SpotTool):
         if skill is None:
             return f"Skill '{name}' não encontrada. Use list_skills para ver as disponíveis."
 
+        params = kwargs.get("params") or {}
+        required = _required_params(skill["steps"])
+        missing = required - params.keys()
+        if missing:
+            return (
+                f"Erro: skill '{name}' requer o(s) parâmetro(s) "
+                f"{', '.join(sorted(missing))}, não fornecido(s) em params. "
+                "Nenhum passo foi executado."
+            )
+
         log = []
         for i, step in enumerate(skill["steps"], start=1):
             tool = self._tools[step["tool"]]
-            result = await tool.execute(action=step["action"], **step["kwargs"])
+            resolved_kwargs = _resolve_kwargs(step["kwargs"], params)
+            result = await tool.execute(action=step["action"], **resolved_kwargs)
             rendered = result if isinstance(result, str) else "[resultado multimodal]"
             log.append(f"  {i}. {step['tool']}.{step['action']}: {rendered}")
             if isinstance(result, str) and result.startswith(("Erro", "Error")):
@@ -206,7 +273,9 @@ class SpotSkillTool(SpotTool):
         for s in skills:
             desc = f" — {s['description']}" if s.get("description") else ""
             steps_str = " → ".join(f"{st['tool']}.{st['action']}" for st in s["steps"])
-            lines.append(f"  • '{s['name']}'{desc}: {steps_str}")
+            params = sorted(_required_params(s["steps"]))
+            params_str = f" (params: {', '.join(params)})" if params else ""
+            lines.append(f"  • '{s['name']}'{params_str}{desc}: {steps_str}")
         return "\n".join(lines)
 
     def _delete_skill(self, kwargs: dict) -> str:
