@@ -16,10 +16,33 @@ Configurado via o bloco "spot.safety" de spot_manifest.json. Limites zerados
 (o default) deixam `ready` False e o check sempre aprova — comportamento
 idêntico a antes deste mecanismo existir, mesmo padrão de opt-in silencioso
 usado por optitrack.py.
+
+Cobertura: originalmente só navigate_to_pose (alvo absoluto) era checado —
+os movimentos relativos da base (move_forward/backward/left/right) não
+tinham nenhuma noção de posição absoluta para checar contra o geofence.
+`project_local_displacement` fecha essa lacuna: dado o pose atual do robô
+(lido via odom, ver SpotService.get_current_pose) e um deslocamento no
+referencial do robô (vx=frente/trás, vy=esquerda/direita), projeta a
+posição final no frame map, para SpotService._move_linear checar antes de
+publicar qualquer comando de velocidade.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+
+
+def project_local_displacement(
+    x: float, y: float, yaw_deg: float, vx: float, vy: float,
+) -> tuple[float, float]:
+    """Projeta a posição no frame map após um deslocamento (vx, vy) no
+    referencial do robô (vx=+frente/-trás, vy=+esquerda/-direita), dado o
+    pose atual (x, y, yaw_deg). Rotação 2D padrão pelo yaw atual. Pura —
+    não depende de ROS2 nem de estado do SpotService."""
+    yaw_rad = math.radians(yaw_deg)
+    proj_x = x + vx * math.cos(yaw_rad) - vy * math.sin(yaw_rad)
+    proj_y = y + vx * math.sin(yaw_rad) + vy * math.cos(yaw_rad)
+    return proj_x, proj_y
 
 
 @dataclass

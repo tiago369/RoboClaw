@@ -19,8 +19,9 @@ import threading
 from typing import Any
 
 from roboclaw.embodied.spot.failures import FailureCategory
+from roboclaw.embodied.spot.image_encoding import encode_rgb_jpeg_b64
 from roboclaw.embodied.spot.optitrack import GraspCoMotionVerifier, OptiTrackConfig
-from roboclaw.embodied.spot.safety_guard import SafetyBounds
+from roboclaw.embodied.spot.safety_guard import SafetyBounds, project_local_displacement
 
 
 class SpotServiceError(Exception):
@@ -173,7 +174,7 @@ class SpotService:
             img = self._latest_rgb
         if img is None:
             return None
-        return _encode_rgb_jpeg_b64(img, quality=quality)
+        return encode_rgb_jpeg_b64(img, quality=quality)
         self._arm_done_event.set()
 
     # ------------------------------------------------------------------
@@ -601,7 +602,20 @@ class SpotService:
 
     async def _move_linear(self, vx: float = 0.0, vy: float = 0.0) -> str:
         self._ensure_ready()
-        from geometry_msgs.msg import Twist
+
+        if self._safety_bounds.ready:
+            blocked = await self._check_linear_move_geofence(vx, vy)
+            if blocked is not None:
+                return blocked
+
+        try:
+            from geometry_msgs.msg import Twist
+        except ImportError:
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "geometry_msgs não disponível",
+            })
+
         speed = 0.5
         dist  = abs(vx) or abs(vy)
         dur   = dist / speed if dist else 0.0
@@ -614,6 +628,87 @@ class SpotService:
                      else "left" if vy > 0 else "right")
         return json.dumps({"status": "ok", "action": f"move_{direction}",
                            "distance_m": dist, "duration_s": round(dur, 2)})
+
+    async def _check_linear_move_geofence(self, vx: float, vy: float) -> str | None:
+        """Checa um deslocamento relativo (vx, vy, referencial do robô)
+        contra o geofence, projetando a posição final a partir do pose
+        atual via odom. Retorna a resposta JSON de erro se deve bloquear,
+        ou None se pode prosseguir.
+
+        Só chamado quando `self._safety_bounds.ready` — diferente do
+        fail-open em configuração malformada/ausente (SafetyBounds.ready),
+        aqui a política é fail-CLOSED: se o geofence está configurado mas o
+        pose atual não pôde ser confirmado (odom indisponível/timeout), o
+        movimento é recusado por precaução, em vez de prosseguir sem
+        verificação — o oposto do fail-open em SafetyBounds.check(), porque
+        aqui o mecanismo existe e o usuário pediu a garantia; um pose
+        desconhecido não é motivo para pular a checagem que ele configurou.
+        """
+        pose = await self.get_current_pose()
+        if pose is None:
+            return json.dumps({
+                "status": "error",
+                "failure_category": FailureCategory.TIMEOUT,
+                "error": (
+                    "Geofence de segurança ativo, mas não foi possível confirmar "
+                    "a posição atual via /odom — movimento recusado por "
+                    "precaução (não é possível verificar se ficaria fora dos "
+                    "limites)."
+                ),
+            })
+
+        proj_x, proj_y = project_local_displacement(
+            pose["x"], pose["y"], pose.get("yaw_deg", 0.0), vx, vy,
+        )
+        in_bounds, reason = self._safety_bounds.check(proj_x, proj_y)
+        if not in_bounds:
+            return json.dumps({
+                "status": "error",
+                "failure_category": FailureCategory.OUT_OF_BOUNDS,
+                "error": f"Movimento bloqueado pelo geofence de segurança: {reason}",
+            })
+        return None
+
+    async def get_current_pose(self) -> dict | None:
+        """Lê a posição atual do robô via /odom (uma leitura pontual, não
+        um estado mantido continuamente). Retorna None se indisponível
+        dentro do timeout (odom não publicando ainda) ou se nav_msgs não
+        está instalado — não é um erro, é "posição desconhecida agora".
+
+        Usado tanto por spot_location(save_current_as) (via
+        SpotLocationTool, que delega aqui em vez de acessar self._node
+        diretamente) quanto pelo geofence de segurança para checar
+        movimentos relativos (_check_linear_move_geofence).
+        """
+        self._ensure_ready()
+        try:
+            from nav_msgs.msg import Odometry
+        except ImportError:
+            return None
+
+        result: dict | None = None
+        done = asyncio.Event()
+
+        def _odom_cb(msg: Any) -> None:
+            nonlocal result
+            import math
+            p = msg.pose.pose.position
+            q = msg.pose.pose.orientation
+            yaw = math.degrees(
+                math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y**2 + q.z**2))
+            )
+            result = {"x": round(p.x, 3), "y": round(p.y, 3), "yaw_deg": round(yaw, 1)}
+            done.set()
+
+        sub = self._node.create_subscription(Odometry, "/odom", _odom_cb, 1)
+        try:
+            await asyncio.wait_for(done.wait(), timeout=3.0)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._node.destroy_subscription(sub)
+
+        return result
 
     async def _await_future(self, future: Any, timeout_s: float) -> Any:
         """
@@ -871,44 +966,3 @@ class SpotService:
             "drift_m": drift_m,
             "tolerance_m": cfg.position_tolerance_m,
         })
-
-
-# ---------------------------------------------------------------------------
-# Codificação de imagem — verificação visual de tarefa (thesis S3.6.1)
-# ---------------------------------------------------------------------------
-
-def _encode_rgb_jpeg_b64(img: Any, quality: int = 80) -> str | None:
-    """
-    Converte uma sensor_msgs/Image (RGB) em JPEG base64 para envio
-    multimodal ao LLM. Retorna None se o encoding não for suportado ou os
-    dados estiverem incompletos — não é um erro, apenas "sem imagem".
-    """
-    import base64
-
-    import cv2
-    import numpy as np
-
-    channels = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4, "mono8": 1}.get(img.encoding)
-    if channels is None or not img.data:
-        return None
-
-    arr = np.frombuffer(bytes(img.data), dtype=np.uint8)
-    try:
-        arr = arr.reshape((img.height, img.step))[:, : img.width * channels]
-        arr = arr.reshape((img.height, img.width, channels))
-    except ValueError:
-        return None
-
-    if img.encoding == "rgb8":
-        arr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-    elif img.encoding == "rgba8":
-        arr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
-    elif img.encoding == "mono8":
-        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
-    # bgr8 is already what cv2.imencode expects; bgra8 keeps its alpha channel,
-    # which cv2 also accepts for JPEG (dropped silently on encode).
-
-    ok, buf = cv2.imencode(".jpg", arr, [cv2.IMWRITE_JPEG_QUALITY, quality])
-    if not ok:
-        return None
-    return base64.b64encode(buf.tobytes()).decode()

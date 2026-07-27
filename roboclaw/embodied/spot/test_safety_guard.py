@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import pathlib
 import sys
@@ -51,7 +52,7 @@ sys.modules["roboclaw.agent.tools.base"].Tool = _Tool
 # Imports do módulo a testar
 # ---------------------------------------------------------------------------
 
-from roboclaw.embodied.spot.safety_guard import SafetyBounds
+from roboclaw.embodied.spot.safety_guard import SafetyBounds, project_local_displacement
 from roboclaw.embodied.spot.service import SpotService
 from roboclaw.embodied.spot.location_memory import LocationMemory
 from roboclaw.embodied.spot.skill_library import SkillLibrary
@@ -114,6 +115,136 @@ def test_point_outside_y_rejected():
     ok, reason = bounds.check(0.0, 5.0)
     assert ok is False and "y=" in reason
     print("✓ SafetyBounds: y fora do range -> rejeitado com motivo")
+
+
+# ---------------------------------------------------------------------------
+# Testes: project_local_displacement() — geometria pura (gap 8, parte 2)
+# ---------------------------------------------------------------------------
+
+def _close(a: tuple, b: tuple, tol: float = 1e-6) -> bool:
+    return math.isclose(a[0], b[0], abs_tol=tol) and math.isclose(a[1], b[1], abs_tol=tol)
+
+def test_project_forward_at_yaw_zero():
+    # De frente (yaw=0), mover 1m para frente (vx=+1) -> +x
+    assert _close(project_local_displacement(0, 0, 0.0, vx=1.0, vy=0.0), (1.0, 0.0))
+    print("✓ project_local_displacement: frente em yaw=0 -> +x")
+
+def test_project_left_at_yaw_zero():
+    # De frente (yaw=0), mover 1m para esquerda (vy=+1) -> +y
+    assert _close(project_local_displacement(0, 0, 0.0, vx=0.0, vy=1.0), (0.0, 1.0))
+    print("✓ project_local_displacement: esquerda em yaw=0 -> +y")
+
+def test_project_forward_at_yaw_90():
+    # Virado 90° (yaw=90), "frente" do robô agora aponta para +y no mapa
+    assert _close(project_local_displacement(0, 0, 90.0, vx=1.0, vy=0.0), (0.0, 1.0))
+    print("✓ project_local_displacement: frente em yaw=90° -> +y no mapa")
+
+def test_project_forward_at_yaw_180():
+    assert _close(project_local_displacement(0, 0, 180.0, vx=1.0, vy=0.0), (-1.0, 0.0))
+    print("✓ project_local_displacement: frente em yaw=180° -> -x no mapa")
+
+def test_project_adds_to_nonzero_current_position():
+    assert _close(project_local_displacement(5.0, 5.0, 0.0, vx=2.0, vy=0.0), (7.0, 5.0))
+    print("✓ project_local_displacement: soma ao pose atual, não parte de (0,0)")
+
+def test_project_zero_displacement_is_identity():
+    assert _close(project_local_displacement(3.0, -2.0, 45.0, vx=0.0, vy=0.0), (3.0, -2.0))
+    print("✓ project_local_displacement: deslocamento zero -> posição inalterada")
+
+
+# ---------------------------------------------------------------------------
+# Testes: SpotService.get_current_pose() — sem ROS2 real
+# ---------------------------------------------------------------------------
+
+async def test_get_current_pose_none_when_nav_msgs_unavailable():
+    """nav_msgs genuinamente não está instalado neste ambiente de teste —
+    prova que get_current_pose() trata isso como 'posição desconhecida',
+    não como uma exceção não tratada."""
+    svc = SpotService()
+    svc._ready = True
+    pose = await svc.get_current_pose()
+    assert pose is None
+    print("✓ get_current_pose: nav_msgs indisponível -> None, não crasha")
+
+
+# ---------------------------------------------------------------------------
+# Testes: geofence em movimentos relativos (_move_linear) — gap 8, parte 2
+# ---------------------------------------------------------------------------
+
+def _fake_pose(x: float, y: float, yaw_deg: float = 0.0):
+    async def _pose():
+        return {"x": x, "y": y, "yaw_deg": yaw_deg}
+    return _pose
+
+async def test_move_forward_disabled_geofence_never_queries_pose():
+    """Prova de custo zero quando desabilitado: get_current_pose nem é
+    chamado, então nenhum roundtrip de odom acontece à toa."""
+    svc = SpotService()  # sem safety_bounds -> ready é False
+    svc._ready = True
+    async def _boom():
+        raise AssertionError("get_current_pose não deveria ser chamado com geofence desabilitado")
+    svc.get_current_pose = _boom
+    try:
+        await svc.move_forward(1.0)
+    except AssertionError:
+        raise
+    except Exception:
+        pass  # esperado -- sem ROS2, falha depois do ponto que nos importa
+    print("✓ move_forward: geofence desabilitado -> get_current_pose nunca é chamado")
+
+async def test_move_forward_inside_geofence_passes_guard():
+    svc = _bounded_service(min_x=-10.0, max_x=10.0, min_y=-10.0, max_y=10.0)
+    svc.get_current_pose = _fake_pose(0.0, 0.0, 0.0)
+    r = await svc.move_forward(1.0)  # projeta (1,0) -- dentro do geofence
+    data = json.loads(r)
+    assert data["status"] == "error"
+    assert data.get("failure_category") != "out_of_bounds"  # passou do guard
+    print("✓ move_forward: deslocamento projetado dentro do geofence -> passa do guard")
+
+async def test_move_forward_outside_geofence_blocked():
+    svc = _bounded_service(min_x=-10.0, max_x=10.0, min_y=-10.0, max_y=10.0)
+    svc.get_current_pose = _fake_pose(9.5, 0.0, 0.0)  # perto da borda
+    r = await svc.move_forward(1.0)  # projeta (10.5, 0) -- fora
+    data = json.loads(r)
+    assert data["status"] == "error"
+    assert data["failure_category"] == "out_of_bounds"
+    print("✓ move_forward: deslocamento projetado fora do geofence -> bloqueado")
+
+async def test_move_forward_respects_current_yaw():
+    """O geofence é sobre a posição no MAPA, não sobre a direção do
+    comando -- um robô virado para o eixo y bloqueado deve ser barrado ao
+    mandar 'forward', mesmo com x livre."""
+    svc = _bounded_service(min_x=-10.0, max_x=10.0, min_y=-1.0, max_y=1.0)
+    svc.get_current_pose = _fake_pose(0.0, 0.0, 90.0)  # virado para +y
+    r = await svc.move_forward(5.0)  # projeta (0, 5) -- fora do range de y
+    data = json.loads(r)
+    assert data["failure_category"] == "out_of_bounds"
+    print("✓ move_forward: geofence respeita o yaw atual do robô, não só o eixo x")
+
+async def test_move_forward_fails_closed_when_pose_unknown():
+    """Diferente do fail-open em configuração malformada: geofence
+    configurado + pose desconhecida = recusa por precaução, não permissão
+    silenciosa."""
+    svc = _bounded_service(min_x=-10.0, max_x=10.0, min_y=-10.0, max_y=10.0)
+    async def _unknown():
+        return None
+    svc.get_current_pose = _unknown
+    r = await svc.move_forward(1.0)
+    data = json.loads(r)
+    assert data["status"] == "error"
+    assert data["failure_category"] != "out_of_bounds"  # não é "confirmado fora", é "não verificável"
+    assert "não foi possível confirmar" in data["error"].lower()
+    print("✓ move_forward: geofence configurado + pose desconhecida -> fail-closed, motivo distinto")
+
+async def test_move_backward_left_right_also_covered():
+    """Os quatro movimentos relativos passam pelo mesmo _move_linear --
+    checa que backward/left/right também disparam o guard, não só forward."""
+    svc = _bounded_service(min_x=-1.0, max_x=1.0, min_y=-1.0, max_y=1.0)
+    svc.get_current_pose = _fake_pose(0.0, 0.0, 0.0)
+    for coro in (svc.move_backward(5.0), svc.move_left(5.0), svc.move_right(5.0)):
+        data = json.loads(await coro)
+        assert data["failure_category"] == "out_of_bounds"
+    print("✓ move_backward/left/right: todos cobertos pelo mesmo guard em _move_linear")
 
 
 # ---------------------------------------------------------------------------
@@ -233,8 +364,21 @@ async def main():
         test_boundary_values_are_inclusive,
         test_point_outside_x_rejected,
         test_point_outside_y_rejected,
+        test_project_forward_at_yaw_zero,
+        test_project_left_at_yaw_zero,
+        test_project_forward_at_yaw_90,
+        test_project_forward_at_yaw_180,
+        test_project_adds_to_nonzero_current_position,
+        test_project_zero_displacement_is_identity,
     ]
     async_tests = [
+        test_get_current_pose_none_when_nav_msgs_unavailable,
+        test_move_forward_disabled_geofence_never_queries_pose,
+        test_move_forward_inside_geofence_passes_guard,
+        test_move_forward_outside_geofence_blocked,
+        test_move_forward_respects_current_yaw,
+        test_move_forward_fails_closed_when_pose_unknown,
+        test_move_backward_left_right_also_covered,
         test_navigate_unconfigured_reaches_nav2_stage,
         test_navigate_inside_geofence_reaches_nav2_stage,
         test_navigate_outside_geofence_blocked_before_nav2,

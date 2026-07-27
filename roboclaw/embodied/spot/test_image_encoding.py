@@ -1,4 +1,4 @@
-"""Testes de _encode_rgb_jpeg_b64 / SpotService.get_camera_jpeg_b64.
+"""Testes de encode_rgb_jpeg_b64 / SpotService.get_camera_jpeg_b64.
 
 Só testa a função pura de codificação (sem rclpy/ROS2) — usa um stub simples
 no lugar de um sensor_msgs/Image real, já que a função só acessa
@@ -11,7 +11,8 @@ import base64
 import numpy as np
 import pytest
 
-from roboclaw.embodied.spot.service import SpotService, _encode_rgb_jpeg_b64
+from roboclaw.embodied.spot.image_encoding import encode_rgb_jpeg_b64
+from roboclaw.embodied.spot.service import SpotService
 
 
 class _FakeRosImage:
@@ -28,7 +29,7 @@ class _FakeRosImage:
 
 def test_encode_rgb8_frame_produces_valid_jpeg():
     img = _FakeRosImage(64, 48, "rgb8")
-    b64 = _encode_rgb_jpeg_b64(img)
+    b64 = encode_rgb_jpeg_b64(img)
     assert b64 is not None
     raw = base64.b64decode(b64)
     assert raw[:2] == b"\xff\xd8"  # JPEG magic bytes
@@ -36,26 +37,26 @@ def test_encode_rgb8_frame_produces_valid_jpeg():
 
 def test_encode_mono8_frame():
     img = _FakeRosImage(32, 32, "mono8")
-    b64 = _encode_rgb_jpeg_b64(img)
+    b64 = encode_rgb_jpeg_b64(img)
     assert b64 is not None
 
 
 def test_encode_unsupported_encoding_returns_none():
     img = _FakeRosImage(32, 32, "rgb8")
     img.encoding = "32FC1"  # depth-style encoding, not supported here
-    assert _encode_rgb_jpeg_b64(img) is None
+    assert encode_rgb_jpeg_b64(img) is None
 
 
 def test_encode_empty_data_returns_none():
     img = _FakeRosImage(32, 32, "rgb8")
     img.data = b""
-    assert _encode_rgb_jpeg_b64(img) is None
+    assert encode_rgb_jpeg_b64(img) is None
 
 
 def test_encode_malformed_dimensions_returns_none():
     img = _FakeRosImage(32, 32, "rgb8")
     img.data = b"\x00" * 10  # far too little data for the declared width/height
-    assert _encode_rgb_jpeg_b64(img) is None
+    assert encode_rgb_jpeg_b64(img) is None
 
 
 def test_get_camera_jpeg_b64_returns_none_without_frame():
