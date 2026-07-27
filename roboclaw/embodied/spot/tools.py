@@ -571,6 +571,7 @@ _LOCATION_ACTIONS = [
     "save_current_as",      # salva a posição atual do robô com um nome
     "delete_location",      # remove um lugar salvo
     "confirm_location",     # reconfirma que um lugar salvo ainda reflete a realidade
+    "check_scene",          # compara a cena atual com a foto de referência do lugar
 ]
 
 
@@ -587,15 +588,19 @@ class SpotLocationTool(SpotTool):
     `spot.location_staleness` estiver configurado no manifest, go_to_location
     avisa quando o lugar não é reconfirmado há muito tempo; confirm_location
     reseta esse relógio depois que o agente checa visualmente que o lugar
-    ainda corresponde ao que foi salvo.
+    ainda corresponde ao que foi salvo. check_scene vai além do relógio: usa
+    a foto de referência salva em save_current_as/confirm_location para dar
+    um sinal visual de verdade sobre mudança de cena, não só uma estimativa
+    baseada em tempo decorrido.
 
     Ações:
       save_location     — salva (x, y, yaw_deg) com um nome descritivo
       go_to_location    — navega até um lugar salvo pelo nome
       list_locations    — lista todos os lugares conhecidos
-      save_current_as   — salva posição atual do robô com um nome
+      save_current_as   — salva posição atual do robô com um nome (com foto de referência, se a câmera estiver disponível)
       delete_location   — remove um lugar da memória
-      confirm_location  — reconfirma um lugar como atual (reseta a idade)
+      confirm_location  — reconfirma um lugar como atual (reseta a idade, atualiza a foto de referência se disponível)
+      check_scene       — compara a foto de referência do lugar com a câmera atual, para o LLM julgar se a cena mudou
     """
 
     def __init__(
@@ -625,9 +630,10 @@ class SpotLocationTool(SpotTool):
             "Use list_locations para ver todos os lugares conhecidos. "
             "Use save_current_as para salvar onde o robô está agora. "
             "Se go_to_location avisar que o lugar está desatualizado (stale), "
-            "confirme com spot_perception(verify_scene) antes de assumir que o "
-            "que você espera encontrar lá ainda está correto, e então chame "
-            "confirm_location para reconfirmar o lugar."
+            "use check_scene para uma comparação visual direta contra a foto "
+            "salva do lugar (mais forte que só confiar no aviso de tempo), ou "
+            "spot_perception(verify_scene) para julgar a cena atual sozinha. "
+            "Depois de confirmar, chame confirm_location para reconfirmar o lugar."
         )
 
     @property
@@ -656,7 +662,7 @@ class SpotLocationTool(SpotTool):
             "additionalProperties": False,
         }
 
-    async def _execute_action(self, action: str, kwargs: dict) -> str:
+    async def _execute_action(self, action: str, kwargs: dict) -> str | list:
         if action == "save_location":
             return self._save_location(kwargs)
 
@@ -673,7 +679,10 @@ class SpotLocationTool(SpotTool):
             return self._delete_location(kwargs)
 
         elif action == "confirm_location":
-            return self._confirm_location(kwargs)
+            return await self._confirm_location(kwargs)
+
+        elif action == "check_scene":
+            return await self._check_scene(kwargs)
 
         return f"Erro: ação '{action}' não tratada."
 
@@ -764,6 +773,7 @@ class SpotLocationTool(SpotTool):
             y=pos["y"],
             yaw_deg=pos.get("yaw_deg", 0.0),
             description=kwargs.get("description", "salvo automaticamente"),
+            reference_image_b64=self._svc.get_camera_jpeg_b64(),
         )
         return (
             f"Posição atual salva como '{name}': "
@@ -778,47 +788,61 @@ class SpotLocationTool(SpotTool):
             return f"Lugar '{name}' removido da memória."
         return f"Lugar '{name}' não encontrado."
 
-    def _confirm_location(self, kwargs: dict) -> str:
+    async def _confirm_location(self, kwargs: dict) -> str:
         name = kwargs.get("name", "")
         if not name:
             return "Erro: confirm_location requer um name."
-        if self._lm.mark_verified(name):
-            return f"Lugar '{name}' reconfirmado como atual."
+        image = self._svc.get_camera_jpeg_b64()
+        if self._lm.mark_verified(name, reference_image_b64=image):
+            note = "" if image else " (sem foto de referência atualizada — câmera indisponível agora)"
+            return f"Lugar '{name}' reconfirmado como atual.{note}"
         return f"Lugar '{name}' não encontrado."
 
+    async def _check_scene(self, kwargs: dict) -> str | list:
+        """Compara a foto de referência do lugar (salva em save_current_as
+        ou confirm_location) com a câmera atual — um sinal visual de
+        verdade sobre mudança de cena, complementar ao aviso baseado em
+        tempo do go_to_location (spot.location_staleness)."""
+        name = kwargs.get("name", "")
+        if not name:
+            return "Erro: check_scene requer um name."
+        loc = self._lm.get(name)
+        if loc is None:
+            return f"Lugar '{name}' não encontrado."
+
+        reference = loc.get("reference_image_b64")
+        if not reference:
+            return (
+                f"Lugar '{name}' não tem foto de referência salva ainda. "
+                "Use save_current_as ou confirm_location estando no local "
+                "para capturar uma."
+            )
+
+        current = self._svc.get_camera_jpeg_b64()
+        if not current:
+            return (
+                f"Não foi possível capturar a câmera atual para comparar com "
+                f"a referência de '{loc['name']}' — sem frame disponível agora."
+            )
+
+        return [
+            {"type": "text", "text": (
+                f"Duas imagens do lugar '{loc['name']}': a primeira é a foto de "
+                "referência salva anteriormente; a segunda é a câmera agora. "
+                "Compare visualmente e julgue se a cena mudou de forma "
+                "relevante (objetos removidos/adicionados/movidos, layout "
+                "diferente) — não apenas diferenças triviais de iluminação ou "
+                "ângulo."
+            )},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{reference}"}},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{current}"}},
+        ]
+
     async def _get_current_position(self) -> dict | None:
-        """Tenta ler a posição atual do robô via /odom."""
-        try:
-            self._svc._ensure_ready()
-            import asyncio
-
-            from nav_msgs.msg import Odometry
-
-            result: dict | None = None
-            done = asyncio.Event()
-
-            def _odom_cb(msg):
-                nonlocal result
-                p = msg.pose.pose.position
-                import math
-                q = msg.pose.pose.orientation
-                yaw = math.degrees(
-                    math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y**2 + q.z**2))
-                )
-                result = {"x": round(p.x, 3), "y": round(p.y, 3), "yaw_deg": round(yaw, 1)}
-                done.set()
-
-            sub = self._svc._node.create_subscription(Odometry, "/odom", _odom_cb, 1)
-            try:
-                await asyncio.wait_for(done.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                pass
-            finally:
-                self._svc._node.destroy_subscription(sub)
-
-            return result
-        except Exception:
-            return None
+        """Posição atual do robô via /odom — delega a SpotService.get_current_pose(),
+        que também é usado pelo geofence de segurança para checar
+        movimentos relativos (não duplica mais a leitura de odom aqui)."""
+        return await self._svc.get_current_pose()
 
 
 # ---------------------------------------------------------------------------

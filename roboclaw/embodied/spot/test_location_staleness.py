@@ -53,10 +53,17 @@ from roboclaw.embodied.spot.tools import SpotLocationTool
 
 
 class MockSpotService:
-    def __init__(self):
+    def __init__(self, camera_available: bool = True):
         self.calls: list[str] = []
+        self._camera_available = camera_available
 
     def _ensure_ready(self): pass
+
+    def get_camera_jpeg_b64(self, quality: int = 80) -> str | None:
+        return "ZmFrZS1qcGVn" if self._camera_available else None  # base64("fake-jpeg")
+
+    async def get_current_pose(self) -> dict | None:
+        return {"x": 1.0, "y": 2.0, "yaw_deg": 0.0}
 
     async def navigate_to_pose(self, x, y, yaw_deg=0.0, frame_id="map", timeout_s=60.0) -> str:
         self.calls.append("navigate_to_pose")
@@ -206,6 +213,94 @@ async def test_confirm_location_unknown_name():
     assert "não encontrado" in r
     print("✓ confirm_location: nome desconhecido -> mensagem clara")
 
+
+# ---------------------------------------------------------------------------
+# Testes: gap 4 (parte 2) — foto de referência e check_scene
+# ---------------------------------------------------------------------------
+
+async def test_save_current_as_captures_reference_image_when_available():
+    svc = MockSpotService(camera_available=True)
+    lm = _tmp_location_memory()
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    await tool.execute(action="save_current_as", name="mesa")
+    assert lm.get("mesa")["reference_image_b64"] is not None
+    print("✓ save_current_as: captura foto de referência quando a câmera está disponível")
+
+async def test_save_current_as_no_image_when_camera_unavailable():
+    svc = MockSpotService(camera_available=False)
+    lm = _tmp_location_memory()
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    r = await tool.execute(action="save_current_as", name="mesa")
+    assert "salva" in r  # o save em si não falha por falta de câmera
+    assert lm.get("mesa")["reference_image_b64"] is None
+    print("✓ save_current_as: sem câmera -> salva mesmo assim, sem foto de referência")
+
+async def test_confirm_location_updates_reference_image_when_available():
+    svc = MockSpotService(camera_available=True)
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0)  # sem imagem (save() direto, não via tool)
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    await tool.execute(action="confirm_location", name="mesa")
+    assert lm.get("mesa")["reference_image_b64"] is not None
+    print("✓ confirm_location: captura foto de referência quando a câmera está disponível")
+
+async def test_confirm_location_keeps_old_image_when_camera_unavailable():
+    svc = MockSpotService(camera_available=False)
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0, reference_image_b64="foto-antiga")
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    r = await tool.execute(action="confirm_location", name="mesa")
+    assert "câmera indisponível" in r
+    assert lm.get("mesa")["reference_image_b64"] == "foto-antiga"  # preservada, não apagada
+    print("✓ confirm_location: sem câmera agora -> mantém a foto antiga em vez de apagar")
+
+async def test_check_scene_no_reference_yet():
+    svc = MockSpotService()
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0)  # sem reference_image_b64
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    r = await tool.execute(action="check_scene", name="mesa")
+    assert isinstance(r, str)
+    assert "não tem foto de referência" in r
+    print("✓ check_scene: lugar sem foto de referência -> mensagem clara, não crasha")
+
+async def test_check_scene_unknown_location():
+    svc = MockSpotService()
+    tool = SpotLocationTool(svc, location_memory=_tmp_location_memory())
+    r = await tool.execute(action="check_scene", name="inexistente")
+    assert "não encontrado" in r
+    print("✓ check_scene: lugar desconhecido -> mensagem clara")
+
+async def test_check_scene_returns_both_images_when_available():
+    svc = MockSpotService(camera_available=True)
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0, reference_image_b64="foto-referencia")
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    r = await tool.execute(action="check_scene", name="mesa")
+    assert isinstance(r, list)
+    assert r[0]["type"] == "text"
+    urls = [b["image_url"]["url"] for b in r[1:]]
+    assert any("foto-referencia" in u for u in urls)  # a referência salva
+    assert len(urls) == 2  # referência + atual
+    print("✓ check_scene: retorna as duas imagens (referência + atual) para o LLM comparar")
+
+async def test_check_scene_current_camera_unavailable():
+    svc = MockSpotService(camera_available=False)
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0, reference_image_b64="foto-referencia")
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    r = await tool.execute(action="check_scene", name="mesa")
+    assert isinstance(r, str)
+    assert "Não foi possível capturar" in r
+    print("✓ check_scene: câmera atual indisponível -> mensagem clara, não crasha")
+
 async def test_list_locations_shows_stale_tag():
     svc = MockSpotService()
     lm = _tmp_location_memory()
@@ -279,6 +374,14 @@ async def main():
         test_go_to_location_no_warning_when_fresh,
         test_confirm_location_clears_future_staleness,
         test_confirm_location_unknown_name,
+        test_save_current_as_captures_reference_image_when_available,
+        test_save_current_as_no_image_when_camera_unavailable,
+        test_confirm_location_updates_reference_image_when_available,
+        test_confirm_location_keeps_old_image_when_camera_unavailable,
+        test_check_scene_no_reference_yet,
+        test_check_scene_unknown_location,
+        test_check_scene_returns_both_images_when_available,
+        test_check_scene_current_camera_unavailable,
         test_list_locations_shows_stale_tag,
         test_confirm_location_schema_present,
         test_factory_wires_staleness_policy,

@@ -42,6 +42,7 @@ class LocationMemory:
         yaw_deg: float = 0.0,
         frame_id: str = "map",
         description: str = "",
+        reference_image_b64: str | None = None,
     ) -> None:
         """Salva ou atualiza um lugar nomeado.
 
@@ -50,6 +51,12 @@ class LocationMemory:
         sem ser reconfirmado (ver `mark_verified`) ou quando `save()` é
         chamado de novo para o mesmo nome (reafirmar a posição também
         conta como confirmação).
+
+        `reference_image_b64` (opcional, JPEG base64) é a foto do lugar no
+        momento do save — usada depois por spot_location(check_scene) para
+        comparar visualmente contra o que a câmera vê agora. Uma nova
+        posição sempre substitui (ou limpa) a imagem antiga, já que uma
+        foto de uma posição diferente não é uma referência válida.
         """
         key = name.lower().strip()
         now = time.time()
@@ -62,19 +69,30 @@ class LocationMemory:
             "description": description,
             "saved_at": now,
             "last_verified_at": now,
+            "reference_image_b64": reference_image_b64,
         }
         self._persist()
 
-    def mark_verified(self, name: str) -> bool:
+    def mark_verified(self, name: str, reference_image_b64: str | None = None) -> bool:
         """Reconfirma um lugar existente — reseta `last_verified_at` para
         agora sem alterar posição/descrição. Usado depois que o agente
         visualmente confirma que o lugar ainda corresponde à realidade
-        (tipicamente via spot_perception(verify_scene) após navegar até
-        lá). Retorna False se o lugar não existe."""
+        (tipicamente via spot_perception(verify_scene) ou
+        spot_location(check_scene) após navegar até lá).
+
+        Se `reference_image_b64` for fornecida, também atualiza a foto de
+        referência do lugar (a posição não muda, então, ao contrário de
+        `save()`, uma foto antiga é mantida se nenhuma nova for fornecida —
+        ainda é melhor que nenhuma referência).
+
+        Retorna False se o lugar não existe.
+        """
         key = name.lower().strip()
         if key not in self._data:
             return False
         self._data[key]["last_verified_at"] = time.time()
+        if reference_image_b64 is not None:
+            self._data[key]["reference_image_b64"] = reference_image_b64
         self._persist()
         return True
 
