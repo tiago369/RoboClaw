@@ -170,3 +170,23 @@ def load_safety_bounds(manifest_path: str | pathlib.Path | None = None):
         min_y=cfg.get("min_y", 0.0),
         max_y=cfg.get("max_y", 0.0),
     )
+
+
+def load_staleness_policy(manifest_path: str | pathlib.Path | None = None):
+    """
+    Carrega o bloco "spot.location_staleness" do manifest e retorna um
+    StalenessPolicy.
+
+    Desabilitado por padrão — go_to_location nunca avisa sobre lugares
+    desatualizados nesse caso, mesmo comportamento de antes deste
+    mecanismo existir.
+    """
+    from roboclaw.embodied.spot.location_staleness import StalenessPolicy
+
+    manifest = load_spot_manifest(manifest_path)
+    cfg = manifest.get("spot", {}).get("location_staleness", {})
+
+    return StalenessPolicy(
+        enabled=cfg.get("enabled", False),
+        max_age_hours=cfg.get("max_age_hours", 24.0),
+    )

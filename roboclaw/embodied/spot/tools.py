@@ -570,6 +570,7 @@ _LOCATION_ACTIONS = [
     "list_locations",       # lista todos os lugares salvos
     "save_current_as",      # salva a posição atual do robô com um nome
     "delete_location",      # remove um lugar salvo
+    "confirm_location",     # reconfirma que um lugar salvo ainda reflete a realidade
 ]
 
 
@@ -581,12 +582,20 @@ class SpotLocationTool(SpotTool):
     de coordenadas explícitas. Essencial para tarefas como:
       "vá para a mesa da cozinha e traga o martelo"
 
+    Um lugar salvo é uma afirmação congelada no tempo sobre o ambiente — o
+    ambiente pode ter mudado desde então (móveis, objetos, layout). Se
+    `spot.location_staleness` estiver configurado no manifest, go_to_location
+    avisa quando o lugar não é reconfirmado há muito tempo; confirm_location
+    reseta esse relógio depois que o agente checa visualmente que o lugar
+    ainda corresponde ao que foi salvo.
+
     Ações:
       save_location     — salva (x, y, yaw_deg) com um nome descritivo
       go_to_location    — navega até um lugar salvo pelo nome
       list_locations    — lista todos os lugares conhecidos
       save_current_as   — salva posição atual do robô com um nome
       delete_location   — remove um lugar da memória
+      confirm_location  — reconfirma um lugar como atual (reseta a idade)
     """
 
     def __init__(
@@ -594,9 +603,12 @@ class SpotLocationTool(SpotTool):
         spot_service: Any,
         location_memory: Any,
         episode_memory: Any = None,
+        staleness_policy: Any = None,
     ) -> None:
         super().__init__(spot_service, episode_memory)
         self._lm = location_memory
+        from roboclaw.embodied.spot.location_staleness import StalenessPolicy
+        self._staleness = staleness_policy or StalenessPolicy()
 
     _valid_actions = _LOCATION_ACTIONS
 
@@ -611,7 +623,11 @@ class SpotLocationTool(SpotTool):
             "Use save_location para registrar uma posição com nome descritivo. "
             "Use go_to_location para navegar até um lugar pelo nome (ex: 'mesa da cozinha'). "
             "Use list_locations para ver todos os lugares conhecidos. "
-            "Use save_current_as para salvar onde o robô está agora."
+            "Use save_current_as para salvar onde o robô está agora. "
+            "Se go_to_location avisar que o lugar está desatualizado (stale), "
+            "confirme com spot_perception(verify_scene) antes de assumir que o "
+            "que você espera encontrar lá ainda está correto, e então chame "
+            "confirm_location para reconfirmar o lugar."
         )
 
     @property
@@ -656,6 +672,9 @@ class SpotLocationTool(SpotTool):
         elif action == "delete_location":
             return self._delete_location(kwargs)
 
+        elif action == "confirm_location":
+            return self._confirm_location(kwargs)
+
         return f"Erro: ação '{action}' não tratada."
 
     def _save_location(self, kwargs: dict) -> str:
@@ -695,8 +714,22 @@ class SpotLocationTool(SpotTool):
         data = _parse(result)
         if data.get("status") == "ok":
             self._store("go_to_location", result, {"location_name": name})
-            return f"Cheguei em '{loc['name']}' ({loc['x']:.2f}, {loc['y']:.2f})."
+            arrived = f"Cheguei em '{loc['name']}' ({loc['x']:.2f}, {loc['y']:.2f})."
+            if self._is_stale(loc):
+                arrived += (
+                    f"\n\nAviso: este lugar não é reconfirmado há mais de "
+                    f"{self._staleness.max_age_hours:.0f}h — o ambiente pode ter "
+                    f"mudado. Use spot_perception(verify_scene) para checar "
+                    f"visualmente antes de assumir que o que você espera "
+                    f"encontrar aqui ainda está correto, depois chame "
+                    f"confirm_location(name='{loc['name']}')."
+                )
+            return arrived
         return f"Erro ao navegar para '{name}': {data.get('error', 'desconhecido')}"
+
+    def _is_stale(self, loc: dict) -> bool:
+        last_verified = loc.get("last_verified_at", loc.get("saved_at", 0))
+        return self._staleness.is_stale(last_verified)
 
     def _list_locations(self) -> str:
         locs = self._lm.list_all()
@@ -705,8 +738,10 @@ class SpotLocationTool(SpotTool):
         lines = ["Lugares conhecidos:"]
         for loc in locs:
             desc = f" — {loc['description']}" if loc.get("description") else ""
+            stale_tag = " [desatualizado]" if self._is_stale(loc) else ""
             lines.append(
-                f"  • '{loc['name']}': ({loc['x']:.2f}, {loc['y']:.2f}, {loc.get('yaw_deg', 0):.1f}°){desc}"
+                f"  • '{loc['name']}': ({loc['x']:.2f}, {loc['y']:.2f}, {loc.get('yaw_deg', 0):.1f}°)"
+                f"{desc}{stale_tag}"
             )
         return "\n".join(lines)
 
@@ -741,6 +776,14 @@ class SpotLocationTool(SpotTool):
             return "Erro: delete_location requer um name."
         if self._lm.delete(name):
             return f"Lugar '{name}' removido da memória."
+        return f"Lugar '{name}' não encontrado."
+
+    def _confirm_location(self, kwargs: dict) -> str:
+        name = kwargs.get("name", "")
+        if not name:
+            return "Erro: confirm_location requer um name."
+        if self._lm.mark_verified(name):
+            return f"Lugar '{name}' reconfirmado como atual."
         return f"Lugar '{name}' não encontrado."
 
     async def _get_current_position(self) -> dict | None:
@@ -787,6 +830,7 @@ def create_spot_tools(
     episode_memory: Any = None,
     location_memory: Any = None,
     skill_library: Any = None,
+    staleness_policy: Any = None,
 ) -> list[SpotTool]:
     """
     Instancia todos os tools do Spot.
@@ -798,6 +842,8 @@ def create_spot_tools(
                           Se None, cria uma com o path default.
         skill_library:    instância de SkillLibrary (opcional)
                           Se None, cria uma com o path default.
+        staleness_policy: instância de StalenessPolicy (opcional)
+                          Se None, desabilitada (comportamento inalterado).
 
     Returns:
         Lista com 5 tools prontos para o ToolRegistry — os quatro grupos de
@@ -805,17 +851,19 @@ def create_spot_tools(
         quatro em skills nomeadas reutilizáveis (ver skill_tool.py).
     """
     from roboclaw.embodied.spot.location_memory import LocationMemory
+    from roboclaw.embodied.spot.location_staleness import StalenessPolicy
     from roboclaw.embodied.spot.skill_library import SkillLibrary
     from roboclaw.embodied.spot.skill_tool import SpotSkillTool
 
     lm = location_memory or LocationMemory()
     lib = skill_library or SkillLibrary()
+    staleness = staleness_policy or StalenessPolicy()
     kw = {"spot_service": spot_service, "episode_memory": episode_memory}
 
     base = SpotBaseTool(**kw)
     arm = SpotArmTool(**kw)
     perception = SpotPerceptionTool(**kw)
-    location = SpotLocationTool(**kw, location_memory=lm)
+    location = SpotLocationTool(**kw, location_memory=lm, staleness_policy=staleness)
     tool_registry = {
         "spot_base": base,
         "spot_arm": arm,

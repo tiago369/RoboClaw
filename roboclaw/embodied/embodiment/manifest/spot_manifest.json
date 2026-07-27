@@ -147,6 +147,12 @@
       "max_x": 0.0,
       "min_y": 0.0,
       "max_y": 0.0
+    },
+
+    "location_staleness": {
+      "_comment": "Saved locations older than max_age_hours since last reconfirmation get a staleness warning from spot_location(go_to_location), prompting a visual re-check instead of trusting a possibly-outdated saved pose. Disabled by default.",
+      "enabled": false,
+      "max_age_hours": 24.0
     }
   }
 }

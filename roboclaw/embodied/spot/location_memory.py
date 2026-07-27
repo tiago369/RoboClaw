@@ -43,8 +43,16 @@ class LocationMemory:
         frame_id: str = "map",
         description: str = "",
     ) -> None:
-        """Salva ou atualiza um lugar nomeado."""
+        """Salva ou atualiza um lugar nomeado.
+
+        `last_verified_at` começa igual a `saved_at` — um lugar recém-salvo
+        é, por definição, atual. Ele só diverge quando o lugar envelhece
+        sem ser reconfirmado (ver `mark_verified`) ou quando `save()` é
+        chamado de novo para o mesmo nome (reafirmar a posição também
+        conta como confirmação).
+        """
         key = name.lower().strip()
+        now = time.time()
         self._data[key] = {
             "name": name,
             "x": float(x),
@@ -52,9 +60,23 @@ class LocationMemory:
             "yaw_deg": float(yaw_deg),
             "frame_id": frame_id,
             "description": description,
-            "saved_at": time.time(),
+            "saved_at": now,
+            "last_verified_at": now,
         }
         self._persist()
+
+    def mark_verified(self, name: str) -> bool:
+        """Reconfirma um lugar existente — reseta `last_verified_at` para
+        agora sem alterar posição/descrição. Usado depois que o agente
+        visualmente confirma que o lugar ainda corresponde à realidade
+        (tipicamente via spot_perception(verify_scene) após navegar até
+        lá). Retorna False se o lugar não existe."""
+        key = name.lower().strip()
+        if key not in self._data:
+            return False
+        self._data[key]["last_verified_at"] = time.time()
+        self._persist()
+        return True
 
     def get(self, name: str) -> dict | None:
         """

@@ -152,8 +152,12 @@ class AgentLoop:
                 self.tools.register(tool)
 
         if getattr(self, "spot_service", None) is not None:
+            from roboclaw.embodied.embodiment.manifest.spot_loader import load_staleness_policy
             from roboclaw.embodied.spot.tools import create_spot_tools
-            for tool in create_spot_tools(self.spot_service, self.episode_memory):
+            for tool in create_spot_tools(
+                self.spot_service, self.episode_memory,
+                staleness_policy=load_staleness_policy(),
+            ):
                 self.tools.register(tool)
 
     def register_spot_tools(self, spot_service: Any) -> None:
@@ -167,8 +171,12 @@ class AgentLoop:
             spot_service: instância de SpotService (ou mock para testes)
         """
         self.spot_service = spot_service
+        from roboclaw.embodied.embodiment.manifest.spot_loader import load_staleness_policy
         from roboclaw.embodied.spot.tools import create_spot_tools
-        for tool in create_spot_tools(spot_service, self.episode_memory):
+        for tool in create_spot_tools(
+            spot_service, self.episode_memory,
+            staleness_policy=load_staleness_policy(),
+        ):
             self.tools.register(tool)
 
     async def _connect_mcp(self) -> None:
