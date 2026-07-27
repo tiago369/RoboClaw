@@ -125,6 +125,18 @@
           "kwargs": {"distance_m": 0.3}
         }
       ]
+    },
+
+    "optitrack": {
+      "_comment": "Frame names below are placeholders — fill in once the mocap rig is finalized. Verification is skipped automatically while gripper_frame/object_frame are blank.",
+      "enabled": false,
+      "gripper_frame": "",
+      "object_frame": "",
+      "base_frame": "",
+      "position_tolerance_m": 0.03,
+      "lookup_timeout_s": 2.0,
+      "settle_time_s": 1.0,
+      "max_pipeline_retries": 2
     }
   }
 }

@@ -19,6 +19,7 @@ import threading
 from typing import Any
 
 from roboclaw.embodied.spot.failures import FailureCategory
+from roboclaw.embodied.spot.optitrack import GraspCoMotionVerifier, OptiTrackConfig
 
 
 class SpotServiceError(Exception):
@@ -33,13 +34,23 @@ class SpotService:
     Inicialização ROS2 é lazy: o nó só é criado na primeira chamada.
     """
 
-    def __init__(self, node_name: str = "roboclaw_spot_node") -> None:
+    def __init__(
+        self,
+        node_name: str = "roboclaw_spot_node",
+        optitrack_config: OptiTrackConfig | None = None,
+    ) -> None:
         self._node_name = node_name
         self._node: Any = None
         self._executor: Any = None
         self._ros_thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._ready = False
+
+        # Verificação de grasp via OptiTrack (opcional — ver optitrack.py)
+        self._optitrack_cfg = optitrack_config or OptiTrackConfig()
+        self._tf_buffer: Any = None
+        self._tf_listener: Any = None
+        self._optitrack_verifier: GraspCoMotionVerifier | None = None
 
         # Camera cache (preenchido por subscribers)
         self._latest_rgb: Any = None
@@ -106,6 +117,14 @@ class SpotService:
         from std_srvs.srv import Trigger
         self._open_gripper_client  = self._node.create_client(Trigger, "/open_gripper")
         self._close_gripper_client = self._node.create_client(Trigger, "/close_gripper")
+
+        # OptiTrack — tf2 buffer só é criado se gripper_frame/object_frame
+        # já estiverem configurados em spot_manifest.json.
+        if self._optitrack_cfg.ready:
+            from tf2_ros import Buffer, TransformListener
+            self._tf_buffer = Buffer()
+            self._tf_listener = TransformListener(self._tf_buffer, self._node)
+            self._optitrack_verifier = GraspCoMotionVerifier(self._tf_buffer, self._optitrack_cfg)
 
         self._ros_thread = threading.Thread(
             target=self._executor.spin, daemon=True
@@ -747,6 +766,95 @@ class SpotService:
             "pose": "carry",
             **({"failure_category": FailureCategory.PLANNING,
                 "error": "Falha ao mover para pose de carry"} if not res.success else {}),
+        })
+
+    # ------------------------------------------------------------------
+    # Verificação de grasp via OptiTrack
+    # ------------------------------------------------------------------
+
+    @property
+    def optitrack_ready(self) -> bool:
+        """True se gripper_frame/object_frame estão configurados em spot_manifest.json."""
+        return self._optitrack_cfg.ready
+
+    @property
+    def optitrack_max_retries(self) -> int:
+        return self._optitrack_cfg.max_pipeline_retries
+
+    async def verify_grasp_optitrack(self) -> str:
+        """
+        Confirma um grasp via co-movimento rígido dos marcadores OptiTrack
+        do gripper e do objeto: mede a translação relativa gripper→objeto,
+        executa um carry (lift), mede de novo, e verifica se o drift ficou
+        dentro da tolerância configurada.
+
+        Requer optitrack_ready=True — o chamador (spot_arm) normalmente já
+        checa isso antes de invocar, mas o método também se protege contra
+        uso indevido em vez de estourar um AttributeError opaco.
+        """
+        self._ensure_ready()
+        cfg = self._optitrack_cfg
+        verifier = self._optitrack_verifier
+
+        if verifier is None:
+            return json.dumps({
+                "status": "error",
+                "failure_category": FailureCategory.IMAGE_CAPTURE,
+                "error": (
+                    "OptiTrack não configurado (gripper_frame/object_frame "
+                    "vazios ou enabled=false em spot_manifest.json)."
+                ),
+            })
+
+        before = verifier.lookup_relative_translation()
+        if before is None:
+            return json.dumps({
+                "status": "error",
+                "failure_category": FailureCategory.IMAGE_CAPTURE,
+                "error": (
+                    f"OptiTrack: transform {cfg.gripper_frame} -> {cfg.object_frame} "
+                    "indisponível antes do lift."
+                ),
+            })
+
+        lift_result = await self.move_arm_to_carry()
+        if json.loads(lift_result).get("status") != "ok":
+            return lift_result
+
+        await asyncio.sleep(cfg.settle_time_s)
+
+        after = verifier.lookup_relative_translation()
+        if after is None:
+            return json.dumps({
+                "status": "error",
+                "failure_category": FailureCategory.IMAGE_CAPTURE,
+                "error": (
+                    f"OptiTrack: transform {cfg.gripper_frame} -> {cfg.object_frame} "
+                    "perdido após o lift."
+                ),
+            })
+
+        co_motion, drift_m = verifier.check(before, after)
+        if not co_motion:
+            return json.dumps({
+                "status": "error",
+                "action": "verify_grasp_optitrack",
+                "failure_category": FailureCategory.GRASP,
+                "drift_m": drift_m,
+                "tolerance_m": cfg.position_tolerance_m,
+                "error": (
+                    f"Objeto não acompanhou o gripper (drift {drift_m}m > "
+                    f"tolerância {cfg.position_tolerance_m}m) — grasp "
+                    "provavelmente falhou ou o objeto escorregou."
+                ),
+            })
+
+        return json.dumps({
+            "status": "ok",
+            "action": "verify_grasp_optitrack",
+            "co_motion": True,
+            "drift_m": drift_m,
+            "tolerance_m": cfg.position_tolerance_m,
         })
 
 

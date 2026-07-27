@@ -39,8 +39,22 @@ sys.modules["roboclaw.agent.tools.base"].Tool = _Tool
 # ---------------------------------------------------------------------------
 
 class MockSpotService:
-    def __init__(self, fail_at: str | None = None):
-        """fail_at: nome da fase que deve falhar (para testes de erro)."""
+    def __init__(
+        self,
+        fail_at: str | None = None,
+        optitrack_ready: bool = False,
+        optitrack_max_retries: int = 2,
+        optitrack_fail_times: int = 0,
+    ):
+        """
+        fail_at: nome da fase que deve falhar (para testes de erro).
+        Também aceita "optitrack_verify" para falhar verify_grasp_optitrack
+        em toda tentativa (falha persistente).
+
+        optitrack_fail_times: número de chamadas a verify_grasp_optitrack
+        que devem falhar antes de passar a confirmar sucesso — simula uma
+        verificação que só confirma depois de N retries do pipeline.
+        """
         self._fail_at = fail_at
         self._last_segmented_points = object()  # truthy
         self._last_grasp_poses = object()
@@ -50,6 +64,10 @@ class MockSpotService:
         self._latest_depth = object()
         self._latest_k_matrix = object()
         self.calls: list[str] = []
+
+        self.optitrack_ready = optitrack_ready
+        self.optitrack_max_retries = optitrack_max_retries
+        self._optitrack_fail_remaining = optitrack_fail_times
 
     def _ensure_ready(self): pass
 
@@ -95,6 +113,19 @@ class MockSpotService:
     async def move_to_home(self, timeout_s: float = 20.0) -> str:
         self.calls.append("move_to_home")
         return json.dumps({"status": "ok", "action": "move_to_home"})
+
+    async def verify_grasp_optitrack(self) -> str:
+        self.calls.append("verify_grasp_optitrack")
+        should_fail = self._fail_at == "optitrack_verify" or self._optitrack_fail_remaining > 0
+        if should_fail:
+            self._optitrack_fail_remaining = max(0, self._optitrack_fail_remaining - 1)
+            return json.dumps({
+                "status": "error", "failure_category": "grasp",
+                "drift_m": 0.12, "tolerance_m": 0.03,
+                "error": "objeto não acompanhou o gripper",
+            })
+        return json.dumps({"status": "ok", "action": "verify_grasp_optitrack",
+                           "co_motion": True, "drift_m": 0.01, "tolerance_m": 0.03})
 
     async def open_gripper(self, timeout_s: float = 5.0) -> str:
         self.calls.append("open_gripper")
@@ -325,6 +356,49 @@ async def test_full_pipeline_no_name():
     print("✓ full_grasp_pipeline: sem object_name → erro")
 
 # ---------------------------------------------------------------------------
+# Testes: full_grasp_pipeline + verificação OptiTrack
+# ---------------------------------------------------------------------------
+
+async def test_full_pipeline_optitrack_disabled_by_default():
+    svc = MockSpotService()  # optitrack_ready=False por padrão
+    arm = SpotArmTool(svc)
+    r = await arm.execute(action="full_grasp_pipeline", object_name="cup")
+    assert "verify_grasp_optitrack" not in svc.calls
+    assert "OptiTrack" not in r
+    print("✓ full_grasp_pipeline: sem OptiTrack configurado, comportamento inalterado")
+
+async def test_full_pipeline_optitrack_confirms_success():
+    svc = MockSpotService(optitrack_ready=True)
+    mem = MockMemory()
+    arm = SpotArmTool(svc, episode_memory=mem)
+    r = await arm.execute(action="full_grasp_pipeline", object_name="cup")
+    assert "OptiTrack" in r
+    assert svc.calls == [
+        "segment_object", "generate_grasps", "plan_trajectory",
+        "execute_grasp", "verify_grasp_optitrack",
+    ]
+    assert any(e["subtask"] == "verify_grasp_optitrack" for e in mem.stored)
+    print("✓ full_grasp_pipeline: verificação OptiTrack roda quando configurada e confirma sucesso")
+
+async def test_full_pipeline_optitrack_retries_after_failed_verification():
+    svc = MockSpotService(optitrack_ready=True, optitrack_max_retries=2, optitrack_fail_times=1)
+    arm = SpotArmTool(svc)
+    r = await arm.execute(action="full_grasp_pipeline", object_name="cup")
+    assert "OptiTrack" in r
+    # 1a tentativa falha na verificação -> reset (open_gripper+move_to_home) -> 2a tentativa confirma
+    assert svc.calls.count("segment_object") == 2
+    assert "open_gripper" in svc.calls and "move_to_home" in svc.calls
+    print("✓ full_grasp_pipeline: falha na verificação OptiTrack reinicia o pipeline do zero")
+
+async def test_full_pipeline_optitrack_exhausts_retries():
+    svc = MockSpotService(optitrack_ready=True, optitrack_max_retries=1, fail_at="optitrack_verify")
+    arm = SpotArmTool(svc)
+    r = await arm.execute(action="full_grasp_pipeline", object_name="cup")
+    assert "tentativas falharam" in r.lower()
+    assert svc.calls.count("segment_object") == 2  # max_retries=1 => 2 tentativas totais
+    print("✓ full_grasp_pipeline: esgota tentativas OptiTrack e reporta falha final")
+
+# ---------------------------------------------------------------------------
 # Testes: SpotPerceptionTool
 # ---------------------------------------------------------------------------
 
@@ -467,6 +541,10 @@ async def main():
         test_full_pipeline_fails_at_plan,
         test_full_pipeline_fails_at_execute,
         test_full_pipeline_no_name,
+        test_full_pipeline_optitrack_disabled_by_default,
+        test_full_pipeline_optitrack_confirms_success,
+        test_full_pipeline_optitrack_retries_after_failed_verification,
+        test_full_pipeline_optitrack_exhausts_retries,
         # Percepção
         test_perception_camera_status_ok,
         test_perception_camera_status_missing,

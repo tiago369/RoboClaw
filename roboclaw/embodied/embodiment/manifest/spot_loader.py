@@ -122,3 +122,28 @@ def _default_reset_sequence() -> list[dict]:
          {"action": "arm_go_to_pose", "kwargs": {"x": 0.5, "y": 0.0, "z": 0.3, "pitch_deg": 0.0}},
         {"action": "move_backward",  "kwargs": {"distance_m": 0.3}},
     ]
+
+
+def load_optitrack_config(manifest_path: str | pathlib.Path | None = None):
+    """
+    Carrega o bloco "spot.optitrack" do manifest e retorna um OptiTrackConfig.
+
+    Frames em branco (rig ainda não finalizado) resultam em ready=False —
+    SpotArmTool.full_grasp_pipeline pula a verificação silenciosamente
+    nesse caso, sem mudar o comportamento anterior.
+    """
+    from roboclaw.embodied.spot.optitrack import OptiTrackConfig
+
+    manifest = load_spot_manifest(manifest_path)
+    cfg = manifest.get("spot", {}).get("optitrack", {})
+
+    return OptiTrackConfig(
+        enabled=cfg.get("enabled", False),
+        gripper_frame=cfg.get("gripper_frame", ""),
+        object_frame=cfg.get("object_frame", ""),
+        base_frame=cfg.get("base_frame", ""),
+        position_tolerance_m=cfg.get("position_tolerance_m", 0.03),
+        lookup_timeout_s=cfg.get("lookup_timeout_s", 2.0),
+        settle_time_s=cfg.get("settle_time_s", 1.0),
+        max_pipeline_retries=cfg.get("max_pipeline_retries", 2),
+    )
