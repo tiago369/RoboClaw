@@ -137,6 +137,16 @@
       "lookup_timeout_s": 2.0,
       "settle_time_s": 1.0,
       "max_pipeline_retries": 2
+    },
+
+    "safety": {
+      "_comment": "Axis-aligned geofence in the map frame. Bounds below are a placeholder zero-box (min == max), which keeps the guard disabled -- navigate_to_pose behaves exactly as before until this is filled in with the mapped area's real extents.",
+      "enabled": false,
+      "frame_id": "map",
+      "min_x": 0.0,
+      "max_x": 0.0,
+      "min_y": 0.0,
+      "max_y": 0.0
     }
   }
 }

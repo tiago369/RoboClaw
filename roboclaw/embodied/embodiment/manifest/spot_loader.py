@@ -147,3 +147,26 @@ def load_optitrack_config(manifest_path: str | pathlib.Path | None = None):
         settle_time_s=cfg.get("settle_time_s", 1.0),
         max_pipeline_retries=cfg.get("max_pipeline_retries", 2),
     )
+
+
+def load_safety_bounds(manifest_path: str | pathlib.Path | None = None):
+    """
+    Carrega o bloco "spot.safety" do manifest e retorna um SafetyBounds.
+
+    Limites zerados (min == max, o default) resultam em ready=False —
+    SpotService.navigate_to_pose() nunca bloqueia navegação nesse caso,
+    mesmo comportamento de antes deste mecanismo existir.
+    """
+    from roboclaw.embodied.spot.safety_guard import SafetyBounds
+
+    manifest = load_spot_manifest(manifest_path)
+    cfg = manifest.get("spot", {}).get("safety", {})
+
+    return SafetyBounds(
+        enabled=cfg.get("enabled", False),
+        frame_id=cfg.get("frame_id", "map"),
+        min_x=cfg.get("min_x", 0.0),
+        max_x=cfg.get("max_x", 0.0),
+        min_y=cfg.get("min_y", 0.0),
+        max_y=cfg.get("max_y", 0.0),
+    )

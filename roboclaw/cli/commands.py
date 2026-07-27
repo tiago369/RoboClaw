@@ -473,9 +473,15 @@ def gateway(
     # Create agent with cron service
     _spot_service_gw = None
     try:
-        from roboclaw.embodied.embodiment.manifest.spot_loader import load_optitrack_config
+        from roboclaw.embodied.embodiment.manifest.spot_loader import (
+            load_optitrack_config,
+            load_safety_bounds,
+        )
         from roboclaw.embodied.spot.service import SpotService
-        _spot_service_gw = SpotService(optitrack_config=load_optitrack_config())
+        _spot_service_gw = SpotService(
+            optitrack_config=load_optitrack_config(),
+            safety_bounds=load_safety_bounds(),
+        )
     except Exception:
         pass  # Spot não disponível
 
@@ -727,9 +733,15 @@ def agent(
     # rodando, as tools retornam erro sem travar o loop do agente.
     _spot_service = None
     try:
-        from roboclaw.embodied.embodiment.manifest.spot_loader import load_optitrack_config
+        from roboclaw.embodied.embodiment.manifest.spot_loader import (
+            load_optitrack_config,
+            load_safety_bounds,
+        )
         from roboclaw.embodied.spot.service import SpotService
-        _spot_service = SpotService(optitrack_config=load_optitrack_config())
+        _spot_service = SpotService(
+            optitrack_config=load_optitrack_config(),
+            safety_bounds=load_safety_bounds(),
+        )
     except Exception:
         pass  # Spot não disponível — agente funciona sem tools do Spot
 

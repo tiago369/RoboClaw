@@ -20,6 +20,7 @@ from typing import Any
 
 from roboclaw.embodied.spot.failures import FailureCategory
 from roboclaw.embodied.spot.optitrack import GraspCoMotionVerifier, OptiTrackConfig
+from roboclaw.embodied.spot.safety_guard import SafetyBounds
 
 
 class SpotServiceError(Exception):
@@ -38,6 +39,7 @@ class SpotService:
         self,
         node_name: str = "roboclaw_spot_node",
         optitrack_config: OptiTrackConfig | None = None,
+        safety_bounds: SafetyBounds | None = None,
     ) -> None:
         self._node_name = node_name
         self._node: Any = None
@@ -51,6 +53,9 @@ class SpotService:
         self._tf_buffer: Any = None
         self._tf_listener: Any = None
         self._optitrack_verifier: GraspCoMotionVerifier | None = None
+
+        # Geofence de navegação (opcional — ver safety_guard.py)
+        self._safety_bounds = safety_bounds or SafetyBounds()
 
         # Camera cache (preenchido por subscribers)
         self._latest_rgb: Any = None
@@ -543,6 +548,16 @@ class SpotService:
     async def navigate_to_pose(self, x: float, y: float, yaw_deg: float = 0.0,
                                 frame_id: str = "map", timeout_s: float = 60.0) -> str:
         self._ensure_ready()
+
+        in_bounds, reason = self._safety_bounds.check(x, y)
+        if not in_bounds:
+            return json.dumps({
+                "status": "error",
+                "action": "navigate_to_pose",
+                "failure_category": FailureCategory.OUT_OF_BOUNDS,
+                "error": f"Navegação bloqueada pelo geofence de segurança: {reason}",
+            })
+
         import math
         try:
             from nav2_msgs.action import NavigateToPose as Nav2Goal

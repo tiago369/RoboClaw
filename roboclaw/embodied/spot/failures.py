@@ -19,9 +19,10 @@ class FailureCategory:
     IMAGE_CAPTURE = "image_capture"        # camera topic has no data
     GRASP_PROCESSING = "grasp_processing"  # Contact GraspNet produced no viable grasp
     TIMEOUT = "timeout"                    # a ROS2 node/service did not respond within its time limit
-    OUT_OF_BOUNDS = "out_of_bounds"        # requested pose outside the reachable workspace
-                                            # (not currently detected by any SpotService check —
-                                            # kept for taxonomy completeness / future use)
+    OUT_OF_BOUNDS = "out_of_bounds"        # navigate_to_pose target outside the configured
+                                            # safety geofence (spot.safety in spot_manifest.json,
+                                            # enforced in SpotService.navigate_to_pose — see
+                                            # safety_guard.py)
     TASK_INCOMPLETE = "task_incomplete"    # every tool reported success, but task-level visual
                                             # verification found the objective wasn't actually met
 
