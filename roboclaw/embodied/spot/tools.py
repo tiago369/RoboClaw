@@ -53,7 +53,7 @@ _PERCEPTION_ACTIONS = [
 # Base
 # ---------------------------------------------------------------------------
 
-class _SpotTool(Tool):
+class SpotTool(Tool):
     #: Overridden per subclass with its own _*_ACTIONS list.
     _valid_actions: list[str] = []
 
@@ -105,7 +105,7 @@ class _SpotTool(Tool):
 # Grupo 1: Base móvel
 # ---------------------------------------------------------------------------
 
-class SpotBaseTool(_SpotTool):
+class SpotBaseTool(SpotTool):
     """
     Controle da base móvel do Spot.
 
@@ -206,7 +206,7 @@ class SpotBaseTool(_SpotTool):
 # Grupo 2: Braço + Pipeline de Grasp
 # ---------------------------------------------------------------------------
 
-class SpotArmTool(_SpotTool):
+class SpotArmTool(SpotTool):
     """
     Controla o braço do Spot e executa o pipeline completo de grasp.
 
@@ -319,11 +319,38 @@ class SpotArmTool(_SpotTool):
         return self._format(action, result)
 
     async def _run_full_pipeline(self, kwargs: dict) -> str:
-        """Executa as 4 fases em sequência com logging de cada etapa."""
+        """
+        Executa as 4 fases em sequência. Se o SpotService tiver o OptiTrack
+        configurado (frames de gripper/objeto definidos em spot_manifest.json),
+        confirma o grasp por co-movimento rígido após a Fase 4 e, em caso de
+        falha na verificação, reinicia o pipeline do zero (nova segmentação)
+        até optitrack_max_retries vezes antes de desistir.
+        """
         name = kwargs.get("object_name", "")
         if not name:
             return "Erro: full_grasp_pipeline requer object_name."
 
+        verify = self._svc.optitrack_ready
+        max_attempts = self._svc.optitrack_max_retries + 1 if verify else 1
+
+        message = ""
+        for attempt in range(1, max_attempts + 1):
+            ok, message = await self._attempt_grasp(name, verify_with_optitrack=verify)
+            if ok:
+                if max_attempts > 1:
+                    message += f"\n(confirmado por OptiTrack na tentativa {attempt}/{max_attempts})"
+                return message
+            if attempt < max_attempts:
+                await self._svc.open_gripper()
+                await self._svc.move_to_home()
+
+        if max_attempts > 1:
+            message += f"\n\nTodas as {max_attempts} tentativas falharam."
+        return message
+
+    async def _attempt_grasp(self, name: str, verify_with_optitrack: bool) -> tuple[bool, str]:
+        """Uma execução das 4 fases do pipeline, mais a verificação OptiTrack
+        quando configurada. Retorna (sucesso, mensagem)."""
         steps = []
 
         # Fase 1 — Segmentação
@@ -331,7 +358,7 @@ class SpotArmTool(_SpotTool):
         self._store("segment_object", r1)
         d1 = _parse(r1)
         if d1.get("status") != "ok":
-            return f"Pipeline falhou na Fase 1 (segmentação): {d1.get('error')}"
+            return False, f"Pipeline falhou na Fase 1 (segmentação): {d1.get('error')}"
         steps.append(f"Segmentação: {d1.get('points_width', '?')} pontos encontrados para '{name}'")
 
         # Fase 2 — Geração de grasps
@@ -339,7 +366,7 @@ class SpotArmTool(_SpotTool):
         self._store("generate_grasps", r2)
         d2 = _parse(r2)
         if d2.get("status") != "ok":
-            return f"Pipeline falhou na Fase 2 (Contact GraspNet): {d2.get('error')}"
+            return False, f"Pipeline falhou na Fase 2 (Contact GraspNet): {d2.get('error')}"
         steps.append(f"Grasps: {d2.get('n_poses', '?')} poses candidatas geradas")
 
         # Fase 3 — Planejamento
@@ -347,7 +374,7 @@ class SpotArmTool(_SpotTool):
         self._store("plan_trajectory", r3)
         d3 = _parse(r3)
         if d3.get("status") != "ok":
-            return f"Pipeline falhou na Fase 3 (cuRobo): {d3.get('error')}"
+            return False, f"Pipeline falhou na Fase 3 (cuRobo): {d3.get('error')}"
         tp = d3.get("target_pose", {}).get("position", {})
         steps.append(f"Trajetória: pose alvo em ({tp.get('x',0):.3f}, {tp.get('y',0):.3f}, {tp.get('z',0):.3f})")
 
@@ -356,13 +383,25 @@ class SpotArmTool(_SpotTool):
         self._store("execute_grasp", r4)
         d4 = _parse(r4)
         if d4.get("status") != "ok":
-            return f"Pipeline falhou na Fase 4 (execução): {d4.get('error')}"
+            return False, f"Pipeline falhou na Fase 4 (execução): {d4.get('error')}"
         steps.append("Execução: braço movido e gripper fechado")
 
-        return (
+        if verify_with_optitrack:
+            r5 = await self._svc.verify_grasp_optitrack()
+            self._store("verify_grasp_optitrack", r5)
+            d5 = _parse(r5)
+            if d5.get("status") != "ok":
+                return False, f"Pipeline executou mas a verificação OptiTrack falhou: {d5.get('error')}"
+            steps.append(
+                f"Verificação OptiTrack: objeto acompanhou o gripper "
+                f"(drift {d5.get('drift_m')}m ≤ {d5.get('tolerance_m')}m)"
+            )
+
+        message = (
             f"Pipeline completo para '{name}':\n" +
             "\n".join(f"  {i+1}. {s}" for i, s in enumerate(steps))
         )
+        return True, message
 
     @staticmethod
     def _format(action: str, result_json: str) -> str:
@@ -389,7 +428,7 @@ class SpotArmTool(_SpotTool):
 # Grupo 3: Percepção — status de câmera
 # ---------------------------------------------------------------------------
 
-class SpotPerceptionTool(_SpotTool):
+class SpotPerceptionTool(SpotTool):
     """
     Verifica o status das câmeras do Spot e a verificação visual de tarefa.
 
@@ -534,7 +573,7 @@ _LOCATION_ACTIONS = [
 ]
 
 
-class SpotLocationTool(_SpotTool):
+class SpotLocationTool(SpotTool):
     """
     Gerencia lugares nomeados e navega para eles.
 
@@ -747,7 +786,8 @@ def create_spot_tools(
     spot_service: Any,
     episode_memory: Any = None,
     location_memory: Any = None,
-) -> list[_SpotTool]:
+    skill_library: Any = None,
+) -> list[SpotTool]:
     """
     Instancia todos os tools do Spot.
 
@@ -756,17 +796,31 @@ def create_spot_tools(
         episode_memory:   instância de RoboClawMemory (opcional)
         location_memory:  instância de LocationMemory (opcional)
                           Se None, cria uma com o path default.
+        skill_library:    instância de SkillLibrary (opcional)
+                          Se None, cria uma com o path default.
 
     Returns:
-        Lista com 4 tools prontos para o ToolRegistry.
+        Lista com 5 tools prontos para o ToolRegistry — os quatro grupos de
+        ações primitivas mais spot_skill, que compõe as ações dos outros
+        quatro em skills nomeadas reutilizáveis (ver skill_tool.py).
     """
     from roboclaw.embodied.spot.location_memory import LocationMemory
+    from roboclaw.embodied.spot.skill_library import SkillLibrary
+    from roboclaw.embodied.spot.skill_tool import SpotSkillTool
 
     lm = location_memory or LocationMemory()
+    lib = skill_library or SkillLibrary()
     kw = {"spot_service": spot_service, "episode_memory": episode_memory}
-    return [
-        SpotBaseTool(**kw),
-        SpotArmTool(**kw),
-        SpotPerceptionTool(**kw),
-        SpotLocationTool(**kw, location_memory=lm),
-    ]
+
+    base = SpotBaseTool(**kw)
+    arm = SpotArmTool(**kw)
+    perception = SpotPerceptionTool(**kw)
+    location = SpotLocationTool(**kw, location_memory=lm)
+    tool_registry = {
+        "spot_base": base,
+        "spot_arm": arm,
+        "spot_perception": perception,
+        "spot_location": location,
+    }
+    skill = SpotSkillTool(**kw, skill_library=lib, tool_registry=tool_registry)
+    return [base, arm, perception, location, skill]
