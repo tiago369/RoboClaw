@@ -4,15 +4,49 @@ x-common-config: &common-config
     dockerfile: Dockerfile
   volumes:
     - ~/.roboclaw:/root/.roboclaw
+  network_mode: host
+  privileged: true
+  environment:
+    - ROS_DOMAIN_ID=22
+    - RMW_IMPLEMENTATION=rmw_zenoh_cpp
+    - SPOT_ROS_LINK_URL=http://127.0.0.1:8765
 
 services:
+  # The only container that talks to the real Spot driver's ROS2 graph
+  # directly — built on ros:humble-ros-base to match the driver's
+  # rmw_zenoh_cpp version. roboclaw-gateway/roboclaw-cli reach it over
+  # plain HTTP (SPOT_ROS_LINK_URL) instead of importing rclpy themselves.
+  # See roboclaw/embodied/spot/ros_link/__init__.py for the full reasoning.
+  roboclaw-ros-bridge:
+    container_name: roboclaw-ros-bridge
+    build:
+      context: .
+      dockerfile: Dockerfile.ros_bridge
+      ssh:
+        - default
+    volumes:
+      - ~/.roboclaw:/root/.roboclaw
+    network_mode: host
+    privileged: true
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
   roboclaw-gateway:
     container_name: roboclaw-gateway
     <<: *common-config
     command: ["gateway"]
     restart: unless-stopped
-    ports:
-      - 18790:18790
+    depends_on:
+      - roboclaw-ros-bridge
+    # Port is already exposed on the host via network_mode: host; no
+    # `ports:` mapping needed (and compose ignores it in host mode anyway).
     deploy:
       resources:
         limits:
@@ -21,7 +55,7 @@ services:
         reservations:
           cpus: '0.25'
           memory: 256M
-  
+
   roboclaw-cli:
     <<: *common-config
     profiles:
@@ -29,3 +63,5 @@ services:
     command: ["status"]
     stdin_open: true
     tty: true
+    depends_on:
+      - roboclaw-ros-bridge

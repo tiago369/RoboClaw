@@ -473,15 +473,8 @@ def gateway(
     # Create agent with cron service
     _spot_service_gw = None
     try:
-        from roboclaw.embodied.embodiment.manifest.spot_loader import (
-            load_optitrack_config,
-            load_safety_bounds,
-        )
-        from roboclaw.embodied.spot.service import SpotService
-        _spot_service_gw = SpotService(
-            optitrack_config=load_optitrack_config(),
-            safety_bounds=load_safety_bounds(),
-        )
+        from roboclaw.embodied.spot.ros_link.client import SpotServiceClient
+        _spot_service_gw = SpotServiceClient()
     except Exception:
         pass  # Spot não disponível
 
@@ -728,20 +721,16 @@ def agent(
     embodied_service = EmbodiedService()
 
     # ── Spot integration ──────────────────────────────────────────────
-    # SpotService é inicializado lazy — o nó ROS2 só é criado quando o
-    # primeiro tool do Spot é chamado. Se o driver ROS2 do Spot não estiver
-    # rodando, as tools retornam erro sem travar o loop do agente.
+    # SpotServiceClient talks to the real SpotService over HTTP, running in
+    # the roboclaw-ros-bridge sidecar (see roboclaw/embodied/spot/ros_link/
+    # __init__.py for why: the real Spot driver's rmw_zenoh_cpp version is
+    # tied to its ROS2 distro, which this process does not match). If the
+    # bridge isn't reachable, calls fail per-tool-call, same as before when
+    # the ROS2 driver wasn't running — the agent loop doesn't crash either way.
     _spot_service = None
     try:
-        from roboclaw.embodied.embodiment.manifest.spot_loader import (
-            load_optitrack_config,
-            load_safety_bounds,
-        )
-        from roboclaw.embodied.spot.service import SpotService
-        _spot_service = SpotService(
-            optitrack_config=load_optitrack_config(),
-            safety_bounds=load_safety_bounds(),
-        )
+        from roboclaw.embodied.spot.ros_link.client import SpotServiceClient
+        _spot_service = SpotServiceClient()
     except Exception:
         pass  # Spot não disponível — agente funciona sem tools do Spot
 

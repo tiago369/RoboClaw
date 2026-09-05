@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1
+#
+# roboclaw-ros-bridge — the ONLY container that talks to the real Spot
+# driver's ROS2 graph directly. Built on ros:humble-ros-base to match the
+# driver's rmw_zenoh_cpp version exactly (rmw_zenoh_cpp does not guarantee
+# wire compatibility across versions — see roboclaw/embodied/spot/ros_link/
+# __init__.py). Deliberately minimal: system Python 3.10 only, no uv/venv,
+# no roboclaw-ai package install — just roboclaw/embodied/spot/ and stdlib,
+# so it never re-grows the Python-version dependency conflicts (lerobot,
+# oauth-cli-kit, ...) that motivated this split in the first place.
+FROM ros:humble-ros-base
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        git openssh-client ca-certificates \
+        python3-colcon-common-extensions \
+        python3-opencv python3-numpy python3-scipy \
+        ros-humble-rmw-zenoh-cpp ros-humble-control-msgs ros-humble-nav2-msgs && \
+    rm -rf /var/lib/apt/lists/*
+
+# grasp_pipeline_interfaces — ROS2 msg/srv definitions the Spot arm/grasp
+# tools import at call time (roboclaw/embodied/spot/service.py). Only the
+# interfaces package is built here, not grasp_pipeline itself (GraspNet/
+# cuRobo pipeline implementation), which has heavy/GPU-only deps this
+# container doesn't need.
+RUN mkdir -p -m 0700 /root/.ssh && \
+    ssh-keyscan -t rsa,ecdsa,ed25519 github.com >> /root/.ssh/known_hosts
+RUN --mount=type=ssh \
+    mkdir -p /opt/grasp_ws/src && \
+    git clone --depth 1 -b develop git@github.com:tiago369/grasp-pipeline.git /opt/grasp_ws/src/grasp-pipeline && \
+    . /opt/ros/humble/setup.sh && \
+    cd /opt/grasp_ws && \
+    colcon build --packages-select grasp_pipeline_interfaces
+
+ENV ROS_DOMAIN_ID=22
+ENV RMW_IMPLEMENTATION=rmw_zenoh_cpp
+ENV PYTHONPATH=/app
+
+WORKDIR /app
+COPY roboclaw/__init__.py roboclaw/__init__.py
+COPY roboclaw/embodied/__init__.py roboclaw/embodied/__init__.py
+COPY roboclaw/embodied/spot/ roboclaw/embodied/spot/
+
+EXPOSE 8765
+
+ENTRYPOINT ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /opt/grasp_ws/install/setup.bash && exec python3 -m roboclaw.embodied.spot.ros_link.server"]
