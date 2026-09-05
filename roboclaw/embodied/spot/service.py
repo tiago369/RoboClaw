@@ -18,6 +18,8 @@ import json
 import threading
 from typing import Any
 
+from roboclaw.embodied.spot.arm_pose_control import ArmPoseController
+from roboclaw.embodied.spot.grasp_trajectory import GraspTrajectoryPlanner
 from roboclaw.embodied.spot.failures import FailureCategory
 from roboclaw.embodied.spot.image_encoding import encode_rgb_jpeg_b64
 from roboclaw.embodied.spot.optitrack import GraspCoMotionVerifier, OptiTrackConfig
@@ -68,19 +70,31 @@ class SpotService:
         self._cmd_vel_pub: Any = None
         self._arm_pose_pub: Any = None
 
-        # Arm status tracking (feedback de /arm_command_status)
-        self._arm_done_event = threading.Event()
-        self._arm_success = False
-
-        # Service clients — grasp_pipeline_interfaces
+        # Service clients — grasp_pipeline_interfaces (lazy, see _ensure_grasp_clients)
         self._seg_client: Any = None       # ThreeDSegmentator
         self._grasp_client: Any = None     # Graspnet
         self._curobo_client: Any = None    # TargetPoses
         self._grasping_client: Any = None  # Grasping
+        self._grasp_clients_ready = False
 
         # Gripper clients — std_srvs/Trigger
         self._open_gripper_client: Any = None
         self._close_gripper_client: Any = None
+
+        # Último estado de gripper comandado (0.0 fechado .. 1.0 aberto).
+        # Preservado nos deslocamentos/rotações relativas do braço (arm_move_cartesian,
+        # arm_rotate_ee) para que um nudge de posição não mexa no gripper —
+        # grasping_service exige um GripperCommand em toda chamada, então algo
+        # precisa ser reenviado; reenviar o último valor é o equivalente a "não mexer".
+        self._last_gripper_position: float = 1.0
+
+        # Pose do braço — leitura via TF e comando via grasping_service,
+        # extraído para arm_pose_control.py (ver docstring do módulo).
+        self._arm_pose = ArmPoseController(self)
+
+        # Fase 3 do pipeline de grasp (plan_trajectory) — extraído para
+        # grasp_trajectory.py (ver docstring do módulo).
+        self._grasp_trajectory = GraspTrajectoryPlanner(self)
 
     # ------------------------------------------------------------------
     # Inicialização ROS2 (lazy)
@@ -103,33 +117,35 @@ class SpotService:
         self._arm_pose_pub = self._node.create_publisher(PoseStamped, "/arm_pose_commands", 10)
 
         # Camera subscribers
+        #
+        # /depth_registered/hand/image (NOT /depth/hand/image) -- confirmed
+        # on the real robot (2026-08-11) that raw /depth/hand/image is a
+        # DIFFERENT physical sensor/FOV than /camera/hand/image (224x171 vs
+        # 640x480, and mapping the depth sensor's own near-cluster into RGB
+        # pixel space via gemini_segmentation.py's resolution-ratio rescale
+        # landed on the wrong object entirely). /depth_registered/hand/image
+        # is already reprojected onto the color camera's exact pixel grid --
+        # same 640x480 resolution AND byte-identical camera_info K matrix as
+        # /camera/hand/image -- so a segmentation mask's RGB pixel
+        # coordinates index directly into it with no rescaling needed.
         from sensor_msgs.msg import CameraInfo, Image
-        self._node.create_subscription(Image,      "/camera/hand/image_raw",    self._rgb_cb,   10)
-        self._node.create_subscription(Image,      "/depth/hand/image_raw",     self._depth_cb, 10)
-        self._node.create_subscription(CameraInfo, "/camera/hand/camera_info",  self._info_cb,  10)
-
-        # Arm status subscriber
-        from std_msgs.msg import String
-        self._node.create_subscription(String, "/arm_command_status", self._arm_status_cb, 10)
-
-        # Grasp pipeline service clients
-        from grasp_pipeline_interfaces.srv import Grasping, Graspnet, TargetPoses, ThreeDSegmentator
-        self._seg_client     = self._node.create_client(ThreeDSegmentator, "tree_d_segment_service")
-        self._grasp_client   = self._node.create_client(Graspnet,          "contact_graspnet_service")
-        self._curobo_client  = self._node.create_client(TargetPoses,       "cu_robo_service")
-        self._grasping_client = self._node.create_client(Grasping,         "grasping_service")
+        self._node.create_subscription(Image,      "/camera/hand/image",           self._rgb_cb,   10)
+        self._node.create_subscription(Image,      "/depth_registered/hand/image", self._depth_cb, 10)
+        self._node.create_subscription(CameraInfo, "/camera/hand/camera_info",     self._info_cb,  10)
 
         # Gripper Trigger services
         from std_srvs.srv import Trigger
         self._open_gripper_client  = self._node.create_client(Trigger, "/open_gripper")
         self._close_gripper_client = self._node.create_client(Trigger, "/close_gripper")
 
-        # OptiTrack — tf2 buffer só é criado se gripper_frame/object_frame
-        # já estiverem configurados em spot_manifest.json.
+        # TF — usado tanto pela leitura de pose do braço (get_arm_pose) quanto,
+        # se configurado, pela verificação de grasp via OptiTrack (mesmo
+        # buffer/listener reaproveitado, para não duplicar a assinatura em /tf).
+        from tf2_ros import Buffer, TransformListener
+        self._tf_buffer = Buffer()
+        self._tf_listener = TransformListener(self._tf_buffer, self._node)
+
         if self._optitrack_cfg.ready:
-            from tf2_ros import Buffer, TransformListener
-            self._tf_buffer = Buffer()
-            self._tf_listener = TransformListener(self._tf_buffer, self._node)
             self._optitrack_verifier = GraspCoMotionVerifier(self._tf_buffer, self._optitrack_cfg)
 
         self._ros_thread = threading.Thread(
@@ -142,6 +158,22 @@ class SpotService:
         with self._lock:
             if not self._ready:
                 self._init_ros()
+
+    def _ensure_grasp_clients(self) -> None:
+        """
+        Cria os service clients do grasp_pipeline_interfaces sob demanda.
+        Separado de _init_ros para que spot_base funcione mesmo sem o
+        pacote grasp_pipeline_interfaces instalado/sourced.
+        """
+        with self._lock:
+            if self._grasp_clients_ready:
+                return
+            from grasp_pipeline_interfaces.srv import Grasping, Graspnet, TargetPoses, ThreeDSegmentator
+            self._seg_client      = self._node.create_client(ThreeDSegmentator, "tree_d_segment_service")
+            self._grasp_client    = self._node.create_client(Graspnet,          "contact_graspnet_service")
+            self._curobo_client   = self._node.create_client(TargetPoses,       "cu_robo_service")
+            self._grasping_client = self._node.create_client(Grasping,         "grasping_service")
+            self._grasp_clients_ready = True
 
     # ------------------------------------------------------------------
     # Camera callbacks
@@ -159,10 +191,6 @@ class SpotService:
         with self._cam_lock:
             self._latest_k_matrix = msg
 
-    def _arm_status_cb(self, msg: Any) -> None:
-        status = msg.data.upper()
-        self._arm_success = "SUCCESS" in status
-
     def get_camera_jpeg_b64(self, quality: int = 80) -> str | None:
         """
         Codifica o último frame RGB da câmera hand como JPEG base64, para
@@ -170,12 +198,48 @@ class SpotService:
         se ainda não houver frame ou o encoding não for suportado — não é
         um erro, apenas "sem imagem disponível ainda".
         """
+        self._ensure_ready()
         with self._cam_lock:
             img = self._latest_rgb
         if img is None:
             return None
         return encode_rgb_jpeg_b64(img, quality=quality)
-        self._arm_done_event.set()
+
+    def camera_status(self) -> str:
+        """
+        Verifica se os três streams de câmera (rgb, depth, camera_info) estão
+        publicando. Extraído de SpotPerceptionTool._camera_status para não
+        exigir acesso direto a _cam_lock/_latest_* de fora de SpotService —
+        necessário para o cliente HTTP (roboclaw/embodied/spot/ros_link/client.py),
+        que só tem acesso ao método público, não aos internals do processo
+        remoto.
+        """
+        self._ensure_ready()
+        with self._cam_lock:
+            has_rgb   = self._latest_rgb   is not None
+            has_depth = self._latest_depth is not None
+            has_info  = self._latest_k_matrix is not None
+
+        status = "ok" if all([has_rgb, has_depth, has_info]) else "warning"
+        missing = [
+            t for t, ok in [("rgb", has_rgb), ("depth", has_depth), ("camera_info", has_info)]
+            if not ok
+        ]
+
+        return json.dumps({
+            "status": status,
+            "action": "camera_status",
+            "rgb_available":   has_rgb,
+            "depth_available": has_depth,
+            "camera_info_available": has_info,
+            "ready_for_grasp": all([has_rgb, has_depth, has_info]),
+            "missing_streams": missing,
+            "topics": {
+                "rgb":   "/camera/hand/image",
+                "depth": "/depth_registered/hand/image",
+                "info":  "/camera/hand/camera_info",
+            },
+        })
 
     # ------------------------------------------------------------------
     # Pipeline de grasp — 4 fases
@@ -197,6 +261,7 @@ class SpotService:
             ou status=error se câmera indisponível ou objeto não encontrado.
         """
         self._ensure_ready()
+        self._ensure_grasp_clients()
 
         with self._cam_lock:
             rgb   = self._latest_rgb
@@ -208,7 +273,7 @@ class SpotService:
                 "status": "error",
                 "failure_category": FailureCategory.IMAGE_CAPTURE,
                 "error": "Dados de câmera não disponíveis. Verifique os tópicos "
-                         "/camera/hand/image_raw, /depth/hand/image_raw e "
+                         "/camera/hand/image, /depth_registered/hand/image e "
                          "/camera/hand/camera_info.",
             })
 
@@ -257,17 +322,28 @@ class SpotService:
             "frame_id": res.segmented_points.header.frame_id,
         })
 
-    async def generate_grasps(self, timeout_s: float = 15.0) -> str:
+    async def generate_grasps(self, timeout_s: float = 300.0) -> str:
         """
         Fase 2 — Geração de grasps: Contact GraspNet sobre a PointCloud2.
 
         Chama contact_graspnet_service (Graspnet).
         Usa a PointCloud2 da última chamada a segment_object().
 
+        Default de 300s (era 15s): contact_graspnet_node pode ter
+        debug_mode=true, que abre uma janela de visualização BLOQUEANTE
+        (nuvem segmentada + grasps calculados) e só responde ao serviço
+        depois que a janela é fechada — um timeout curto no lado do
+        cliente cortava a chamada antes de dar tempo de olhar a janela,
+        mesmo com o servidor funcionando normalmente (só esperando o
+        usuário fechar). Custo zero quando debug_mode=false: a resposta
+        chega rápido de qualquer forma, o timeout maior só importa quando
+        realmente é usado.
+
         Returns:
             JSON com n_poses e lista de poses candidatas.
         """
         self._ensure_ready()
+        self._ensure_grasp_clients()
 
         if not hasattr(self, "_last_segmented_points") or self._last_segmented_points is None:
             return json.dumps({
@@ -330,70 +406,17 @@ class SpotService:
             "top_poses": poses_summary,
         })
 
-    async def plan_trajectory(self, timeout_s: float = 20.0) -> str:
-        """
-        Fase 3 — Planejamento: cuRobo escolhe a melhor pose e planeja trajetória.
-
-        Chama cu_robo_service (TargetPoses).
-        Usa as poses da última chamada a generate_grasps().
-
-        Returns:
-            JSON com a target_pose selecionada ou error se planejamento falhou.
-        """
-        self._ensure_ready()
-
-        if not hasattr(self, "_last_grasp_poses") or self._last_grasp_poses is None:
-            return json.dumps({
-                "status": "error",
-                "failure_category": FailureCategory.PLANNING,
-                "error": "Nenhuma PoseArray disponível. Execute generate_grasps() primeiro.",
-            })
-
-        if not self._curobo_client.wait_for_service(timeout_sec=timeout_s):
-            return json.dumps({
-                "status": "error",
-                "failure_category": FailureCategory.TIMEOUT,
-                "error": f"cu_robo_service não respondeu em {timeout_s}s",
-            })
-
-        from grasp_pipeline_interfaces.srv import TargetPoses
-        req = TargetPoses.Request()
-        req.grasp_poses = self._last_grasp_poses
-
-        try:
-            future = self._curobo_client.call_async(req)
-            res = await self._await_future(future, timeout_s)
-        except asyncio.TimeoutError:
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "plan_trajectory timed out",
-            })
-
-        if not res.success:
-            return json.dumps({
-                "status": "error",
-                "failure_category": FailureCategory.PLANNING,
-                "error": "cuRobo não encontrou trajetória válida para nenhuma das poses.",
-            })
-
-        self._last_target_pose = res.target_pose
-        p = res.target_pose.pose
-
-        return json.dumps({
-            "status": "ok",
-            "action": "plan_trajectory",
-            "target_pose": {
-                "frame_id": res.target_pose.header.frame_id,
-                "position": {"x": round(p.position.x, 4), "y": round(p.position.y, 4), "z": round(p.position.z, 4)},
-                "orientation": {"x": round(p.orientation.x, 4), "y": round(p.orientation.y, 4),
-                                "z": round(p.orientation.z, 4), "w": round(p.orientation.w, 4)},
-            },
-        })
+    async def plan_trajectory(self, timeout_s: float = 90.0) -> str:
+        """Fase 3 — Planejamento (ver GraspTrajectoryPlanner.plan). cuRobo
+        valida alcançabilidade/self-collision entre os top-5 candidatos de
+        generate_grasps(); o clamp de segurança contra a mesa via /odometry
+        continua aplicado, já que cuRobo roda sem world model da mesa."""
+        return await self._grasp_trajectory.plan(timeout_s)
 
     async def execute_grasp(
         self,
         close_gripper: bool = True,
-        timeout_s: float = 30.0,
+        timeout_s: float = 35.0,
     ) -> str:
         """
         Fase 4 — Execução: move o braço e fecha o gripper.
@@ -406,6 +429,7 @@ class SpotService:
             close_gripper: True = fechar gripper (pegar), False = abrir (soltar)
         """
         self._ensure_ready()
+        self._ensure_grasp_clients()
 
         if not hasattr(self, "_last_target_pose") or self._last_target_pose is None:
             return json.dumps({
@@ -431,6 +455,7 @@ class SpotService:
         g_cmd.position   = 0.0 if close_gripper else 1.0
         g_cmd.max_effort = 10.0
         req.gripper_command = g_cmd
+        self._last_gripper_position = g_cmd.position
 
         action_category = FailureCategory.GRASP if close_gripper else FailureCategory.PLACE
 
@@ -456,12 +481,13 @@ class SpotService:
             "gripper": "closed" if close_gripper else "open",
         })
 
-    async def move_to_home(self, timeout_s: float = 20.0) -> str:
+    async def move_to_home(self, timeout_s: float = 35.0) -> str:
         """
         Move braço para a pose home e abre o gripper.
         Usa grasping_service com a home pose hardcoded do state_machine_node.
         """
         self._ensure_ready()
+        self._ensure_grasp_clients()
 
         if not self._grasping_client.wait_for_service(timeout_sec=timeout_s):
             return json.dumps({
@@ -472,13 +498,22 @@ class SpotService:
         from control_msgs.msg import GripperCommand
         from geometry_msgs.msg import PoseStamped
         from grasp_pipeline_interfaces.srv import Grasping
+        from roboclaw.embodied.spot.orientation import euler_deg_to_quat
+
+        # Updated from the "test_arm" saved pose — a low, downward-aimed
+        # position that keeps the box in the hand camera's view, rather than
+        # the arm's original 0.5/0.5 upright default.
+        home_qx, home_qy, home_qz, home_qw = euler_deg_to_quat(117.4, 88.8, 117.4)
 
         home = PoseStamped()
         home.header.frame_id = "body"
-        home.pose.position.x = 0.5
-        home.pose.position.y = 0.0
-        home.pose.position.z = 0.5
-        home.pose.orientation.w = 1.0
+        home.pose.position.x = 0.703
+        home.pose.position.y = -0.0002
+        home.pose.position.z = 0.199
+        home.pose.orientation.x = home_qx
+        home.pose.orientation.y = home_qy
+        home.pose.orientation.z = home_qz
+        home.pose.orientation.w = home_qw
 
         req = Grasping.Request()
         req.arm_command = home
@@ -486,6 +521,7 @@ class SpotService:
         g_cmd.position   = 1.0   # aberto
         g_cmd.max_effort = 10.0
         req.gripper_command = g_cmd
+        self._last_gripper_position = g_cmd.position
 
         try:
             future = self._grasping_client.call_async(req)
@@ -506,12 +542,14 @@ class SpotService:
     async def open_gripper(self, timeout_s: float = 5.0) -> str:
         """Abre o gripper via /open_gripper (std_srvs/Trigger)."""
         self._ensure_ready()
+        self._last_gripper_position = 1.0
         return await self._call_trigger(
             self._open_gripper_client, "open_gripper", timeout_s, FailureCategory.PLACE)
 
     async def close_gripper(self, timeout_s: float = 5.0) -> str:
         """Fecha o gripper via /close_gripper (std_srvs/Trigger)."""
         self._ensure_ready()
+        self._last_gripper_position = 0.0
         return await self._call_trigger(
             self._close_gripper_client, "close_gripper", timeout_s, FailureCategory.GRASP)
 
@@ -651,7 +689,7 @@ class SpotService:
                 "failure_category": FailureCategory.TIMEOUT,
                 "error": (
                     "Geofence de segurança ativo, mas não foi possível confirmar "
-                    "a posição atual via /odom — movimento recusado por "
+                    "a posição atual via /odometry — movimento recusado por "
                     "precaução (não é possível verificar se ficaria fora dos "
                     "limites)."
                 ),
@@ -670,7 +708,7 @@ class SpotService:
         return None
 
     async def get_current_pose(self) -> dict | None:
-        """Lê a posição atual do robô via /odom (uma leitura pontual, não
+        """Lê a posição atual do robô via /odometry (uma leitura pontual, não
         um estado mantido continuamente). Retorna None se indisponível
         dentro do timeout (odom não publicando ainda) ou se nav_msgs não
         está instalado — não é um erro, é "posição desconhecida agora".
@@ -700,7 +738,7 @@ class SpotService:
             result = {"x": round(p.x, 3), "y": round(p.y, 3), "yaw_deg": round(yaw, 1)}
             done.set()
 
-        sub = self._node.create_subscription(Odometry, "/odom", _odom_cb, 1)
+        sub = self._node.create_subscription(Odometry, "/odometry", _odom_cb, 1)
         try:
             await asyncio.wait_for(done.wait(), timeout=3.0)
         except asyncio.TimeoutError:
@@ -774,109 +812,59 @@ class SpotService:
             self._node.destroy_node()
 
     # ------------------------------------------------------------------
-    # Poses especiais do braço
+    # Pose do braço — ver arm_pose_control.ArmPoseController
     # ------------------------------------------------------------------
+    # Lógica completa extraída para arm_pose_control.py (limite de 1000
+    # linhas por arquivo); os métodos abaixo só delegam para self._arm_pose,
+    # mantendo a superfície pública de SpotService inalterada.
 
-    async def move_arm_to_observe(self, timeout_s: float = 15.0) -> str:
-        """
-        Move o braço para a pose de observação — posição elevada que
-        maximiza o campo de visão da câmera hand antes da segmentação.
-        Pose calibrada para o Spot: braço esticado para frente e ligeiramente
-        para cima, câmera apontando para a superfície de trabalho.
-        """
-        self._ensure_ready()
-        if not self._grasping_client.wait_for_service(timeout_sec=timeout_s):
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "grasping_service indisponível",
-            })
+    async def move_arm_to_observe(self, surface: str = "table", timeout_s: float = 35.0) -> str:
+        """Move o braço para a pose de observação (ver ArmPoseController.move_to_observe)."""
+        return await self._arm_pose.move_to_observe(surface=surface, timeout_s=timeout_s)
 
-        from control_msgs.msg import GripperCommand
-        from geometry_msgs.msg import PoseStamped
-        from grasp_pipeline_interfaces.srv import Grasping
+    async def move_arm_to_carry(self, timeout_s: float = 35.0) -> str:
+        """Move o braço para a pose de carry (ver ArmPoseController.move_to_carry)."""
+        return await self._arm_pose.move_to_carry(timeout_s)
 
-        observe_pose = PoseStamped()
-        observe_pose.header.frame_id = "body"
-        observe_pose.pose.position.x = 0.7   # frente
-        observe_pose.pose.position.y = 0.0   # centro
-        observe_pose.pose.position.z = 0.2   # altura moderada
-        # Câmera apontando ligeiramente para baixo (pitch ~30°)
-        import math
-        pitch = math.radians(-30)
-        observe_pose.pose.orientation.y = math.sin(pitch / 2)
-        observe_pose.pose.orientation.w = math.cos(pitch / 2)
+    async def get_arm_pose(self) -> dict | None:
+        """Lê a pose atual do end-effector via TF (ver ArmPoseController.get_pose)."""
+        return await self._arm_pose.get_pose()
 
-        req = Grasping.Request()
-        req.arm_command = observe_pose
-        g_cmd = GripperCommand()
-        g_cmd.position   = 1.0   # gripper aberto
-        g_cmd.max_effort = 5.0
-        req.gripper_command = g_cmd
+    async def arm_go_to_pose(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        roll_deg: float = 0.0,
+        pitch_deg: float = 0.0,
+        yaw_deg: float = 0.0,
+        frame_id: str = "body",
+        timeout_s: float = 35.0,
+    ) -> str:
+        """Move o end-effector para uma pose absoluta (ver ArmPoseController.go_to_pose).
+        Referenciado por spot.eap.reset_sequence em spot_manifest.json."""
+        return await self._arm_pose.go_to_pose(
+            x, y, z, roll_deg, pitch_deg, yaw_deg, frame_id, timeout_s)
 
-        try:
-            future = self._grasping_client.call_async(req)
-            res = await self._await_future(future, timeout_s)
-        except asyncio.TimeoutError:
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "move_arm_to_observe timed out",
-            })
+    async def arm_move_cartesian(
+        self,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.0,
+        timeout_s: float = 35.0,
+    ) -> str:
+        """Desloca o end-effector relativo à pose atual (ver ArmPoseController.move_cartesian)."""
+        return await self._arm_pose.move_cartesian(dx, dy, dz, timeout_s)
 
-        return json.dumps({
-            "status": "ok" if res.success else "error",
-            "action": "move_arm_to_observe",
-            "pose": "observe",
-            **({"failure_category": FailureCategory.PLANNING,
-                "error": "Falha ao mover para pose de observação"} if not res.success else {}),
-        })
-
-    async def move_arm_to_carry(self, timeout_s: float = 15.0) -> str:
-        """
-        Move o braço para a pose de carry — posição compacta e segura
-        para transportar o objeto durante a navegação sem colidir com
-        obstáculos ou desestabilizar o Spot.
-        """
-        self._ensure_ready()
-        if not self._grasping_client.wait_for_service(timeout_sec=timeout_s):
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "grasping_service indisponível",
-            })
-
-        from control_msgs.msg import GripperCommand
-        from geometry_msgs.msg import PoseStamped
-        from grasp_pipeline_interfaces.srv import Grasping
-
-        carry_pose = PoseStamped()
-        carry_pose.header.frame_id = "body"
-        carry_pose.pose.position.x = 0.4   # recolhido
-        carry_pose.pose.position.y = 0.0
-        carry_pose.pose.position.z = 0.3   # elevado para não arrastar
-        carry_pose.pose.orientation.w = 1.0  # neutro
-
-        req = Grasping.Request()
-        req.arm_command = carry_pose
-        g_cmd = GripperCommand()
-        g_cmd.position   = 0.0   # gripper fechado (segurando o objeto)
-        g_cmd.max_effort = 10.0
-        req.gripper_command = g_cmd
-
-        try:
-            future = self._grasping_client.call_async(req)
-            res = await self._await_future(future, timeout_s)
-        except asyncio.TimeoutError:
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "move_arm_to_carry timed out",
-            })
-
-        return json.dumps({
-            "status": "ok" if res.success else "error",
-            "action": "move_arm_to_carry",
-            "pose": "carry",
-            **({"failure_category": FailureCategory.PLANNING,
-                "error": "Falha ao mover para pose de carry"} if not res.success else {}),
-        })
+    async def arm_rotate_ee(
+        self,
+        droll_deg: float = 0.0,
+        dpitch_deg: float = 0.0,
+        dyaw_deg: float = 0.0,
+        timeout_s: float = 35.0,
+    ) -> str:
+        """Gira o end-effector relativo à sua orientação atual (ver ArmPoseController.rotate_ee)."""
+        return await self._arm_pose.rotate_ee(droll_deg, dpitch_deg, dyaw_deg, timeout_s)
 
     # ------------------------------------------------------------------
     # Verificação de grasp via OptiTrack
