@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM ros:jazzy-ros-base
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
@@ -38,6 +39,9 @@ RUN mkdir -p bridge && \
 COPY roboclaw/ roboclaw/
 COPY bridge/ bridge/
 RUN uv pip install --no-cache .
+
+RUN python3 -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
+ENV HF_HUB_OFFLINE=1
 
 WORKDIR /app/bridge
 RUN npm install && npm run build
