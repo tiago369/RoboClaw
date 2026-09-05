@@ -50,6 +50,7 @@ dependencies = [
     "uvicorn[standard]>=0.34.0,<1.0.0",
     "lerobot[feetech,dynamixel,pi]",
     "pyserial>=3.5,<4.0",
+    "sentence-transformers>=3.0.0",
 ]
 
 [project.optional-dependencies]
