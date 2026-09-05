@@ -89,13 +89,10 @@ class RoboClawMemory:
         succ = sum(1 for e in episodes if e.outcome == "success")
         fail = sum(1 for e in episodes if e.outcome == "failed")
         rec = sum(1 for e in episodes if e.outcome == "recovered")
-        counts: dict[str, int] = {}
-        for e in episodes:
-            counts[e.subtask] = counts.get(e.subtask, 0) + 1
         return {
             "total_episodes": total, "successes": succ, "failures": fail, "recoveries": rec,
             "success_rate": round(succ / total, 2) if total else 0.0,
-            "problematic_subtasks": [s for s, c in counts.items() if c > 1],
+            "subtasks_with_failures": sorted({e.subtask for e in episodes if e.outcome == "failed"}),
         }
 
     async def distill(self, provider: Any, model: str, max_episodes: int = 15) -> str:

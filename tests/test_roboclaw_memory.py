@@ -122,7 +122,7 @@ def test_stats_is_read_only(memory):
     assert stats["total_episodes"] == 2
     assert stats["successes"] == 1
     assert stats["failures"] == 1
-    assert "move_forward" in stats["problematic_subtasks"]
+    assert "move_forward" in stats["subtasks_with_failures"]
     assert memory.task_id == task_id_before  # no mutation, unlike the old consolidate()
 
 
