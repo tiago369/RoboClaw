@@ -41,6 +41,16 @@ _ARM_ACTIONS = [
     "move_to_carry",        # Move braço para pose de carry (pós-grasp, durante nav)
     "open_gripper",         # Abre gripper via /open_gripper
     "close_gripper",        # Fecha gripper via /close_gripper
+    "move_arm_forward", "move_arm_backward",  # Deslocamento relativo do end-effector (frame body)
+    "move_arm_left", "move_arm_right",
+    "move_arm_up", "move_arm_down",
+    "rotate_ee_roll", "rotate_ee_pitch", "rotate_ee_yaw",  # Rotação relativa do end-effector
+    "arm_go_to_pose",        # Move o end-effector para uma pose absoluta (x, y, z, roll/pitch/yaw)
+    "get_arm_pose",          # Lê a pose atual do end-effector
+    "save_arm_pose",         # Salva a pose atual do braço com um nome, na memória
+    "go_to_arm_pose",        # Move o braço para uma pose salva pelo nome
+    "list_arm_poses",        # Lista as poses de braço salvas
+    "delete_arm_pose",       # Remove uma pose de braço salva
 ]
 
 _PERCEPTION_ACTIONS = [
@@ -223,7 +233,28 @@ class SpotArmTool(SpotTool):
       open_gripper   → /open_gripper (std_srvs/Trigger)
       close_gripper  → /close_gripper (std_srvs/Trigger)
       move_to_home   → pose home + abre gripper
+
+    Posicionamento manual do braço (fora do pipeline de grasp):
+      move_arm_forward/backward/left/right/up/down → nudge relativo do
+        end-effector no frame body (parâmetro step_m)
+      rotate_ee_roll/pitch/yaw → rotação relativa do end-effector no seu
+        próprio referencial (parâmetro angle_deg)
+      arm_go_to_pose  → pose absoluta explícita (x, y, z, roll/pitch/yaw_deg)
+      get_arm_pose    → lê a pose atual do end-effector
+      save_arm_pose / go_to_arm_pose / list_arm_poses / delete_arm_pose →
+        memoriza e reutiliza poses do braço por nome
     """
+
+    def __init__(
+        self,
+        spot_service: Any,
+        episode_memory: Any = None,
+        arm_pose_memory: Any = None,
+    ) -> None:
+        super().__init__(spot_service, episode_memory)
+        from roboclaw.embodied.spot.arm_pose_memory import ArmPoseMemory
+        from roboclaw.embodied.spot.arm_pose_tool import ArmPoseActions
+        self._pose_actions = ArmPoseActions(self, arm_pose_memory or ArmPoseMemory())
 
     _valid_actions = _ARM_ACTIONS
 
@@ -239,6 +270,16 @@ class SpotArmTool(SpotTool):
             "Fases individuais: segment_object → generate_grasps → plan_trajectory → execute_grasp. "
             "Controle do gripper: open_gripper / close_gripper. "
             "Retornar à posição segura: move_to_home. "
+            "move_to_observe aceita surface ('table'/'drawer'/'floor', default "
+            "'table') para usar a pose calibrada daquela superfície — salve-as "
+            "antes com save_arm_pose(name='observe_<surface>'); sem pose salva "
+            "cai na pose default fixa. "
+            "Para posicionar o braço manualmente: move_arm_forward/backward/"
+            "left/right/up/down (nudge relativo) e rotate_ee_roll/pitch/yaw "
+            "(rotação relativa do end-effector), ou arm_go_to_pose para uma "
+            "pose absoluta explícita. Use get_arm_pose para saber onde o "
+            "braço está agora, e save_arm_pose/go_to_arm_pose/list_arm_poses/"
+            "delete_arm_pose para memorizar e reutilizar poses por nome. "
             "Após um grasp/place, cada tool retornar 'ok' não garante que o "
             "objeto foi de fato seguro ou posicionado corretamente — use "
             "spot_perception(action=verify_scene) para confirmar visualmente "
@@ -269,12 +310,58 @@ class SpotArmTool(SpotTool):
                         "false = abrir (soltar). Default true."
                     ),
                 },
+                "surface": {
+                    "type": "string",
+                    "enum": ["table", "drawer", "floor"],
+                    "description": (
+                        "Para move_to_observe: qual pose de observação usar "
+                        "(pose salva 'observe_<surface>', ou default fixo se "
+                        "nenhuma foi salva ainda). Default 'table'."
+                    ),
+                },
+                "step_m": {
+                    "type": "number", "minimum": 0.01, "maximum": 0.5,
+                    "description": (
+                        "Distância do nudge relativo do end-effector, em metros. "
+                        "Para move_arm_forward/backward/left/right/up/down. Default 0.05 (5cm)."
+                    ),
+                },
+                "angle_deg": {
+                    "type": "number", "minimum": -90.0, "maximum": 90.0,
+                    "description": (
+                        "Ângulo da rotação relativa do end-effector, em graus "
+                        "(sinal define o sentido). Para rotate_ee_roll/pitch/yaw. Default 15."
+                    ),
+                },
+                "x": {"type": "number", "description": "Posição X no frame body (metros). Obrigatório para arm_go_to_pose."},
+                "y": {"type": "number", "description": "Posição Y no frame body (metros). Obrigatório para arm_go_to_pose."},
+                "z": {"type": "number", "description": "Posição Z no frame body (metros). Obrigatório para arm_go_to_pose."},
+                "roll_deg": {"type": "number", "description": "Roll absoluto do end-effector, em graus. Default 0."},
+                "pitch_deg": {"type": "number", "description": "Pitch absoluto do end-effector, em graus. Default 0."},
+                "yaw_deg": {"type": "number", "description": "Yaw absoluto do end-effector, em graus. Default 0."},
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "Nome da pose de braço salva. Obrigatório para save_arm_pose, "
+                        "go_to_arm_pose e delete_arm_pose."
+                    ),
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Descrição opcional da pose salva (save_arm_pose).",
+                },
             },
             "required": ["action"],
             "additionalProperties": False,
         }
 
-    async def _execute_action(self, action: str, kwargs: dict) -> str:
+    async def _execute_action(self, action: str, kwargs: dict) -> str | list:
+        # -- Pose do braço: nudges/rotação relativa, pose absoluta e memória
+        # (self-contained — trata seu próprio _store/formatação; ver arm_pose_tool.py) --
+        pose_result = await self._pose_actions.dispatch(action, kwargs)
+        if pose_result is not None:
+            return pose_result
+
         # -- Pipeline completo --
         if action == "full_grasp_pipeline":
             return await self._run_full_pipeline(kwargs)
@@ -300,9 +387,6 @@ class SpotArmTool(SpotTool):
         elif action == "move_to_home":
             result = await self._svc.move_to_home()
 
-        elif action == "move_to_observe":
-            result = await self._svc.move_arm_to_observe()
-
         elif action == "move_to_carry":
             result = await self._svc.move_arm_to_carry()
 
@@ -320,7 +404,9 @@ class SpotArmTool(SpotTool):
 
     async def _run_full_pipeline(self, kwargs: dict) -> str:
         """
-        Executa as 4 fases em sequência. Se o SpotService tiver o OptiTrack
+        Move o braço para home e executa as 4 fases em sequência (repete
+        esse reset antes de cada tentativa, não só entre retries — ver
+        comentário no loop abaixo). Se o SpotService tiver o OptiTrack
         configurado (frames de gripper/objeto definidos em spot_manifest.json),
         confirma o grasp por co-movimento rígido após a Fase 4 e, em caso de
         falha na verificação, reinicia o pipeline do zero (nova segmentação)
@@ -335,14 +421,22 @@ class SpotArmTool(SpotTool):
 
         message = ""
         for attempt in range(1, max_attempts + 1):
+            # Reset para a pose home ANTES de cada tentativa, incluindo a
+            # primeira — não só entre retries. plan_trajectory (Fase 3, via
+            # cuRobo) pode falhar em achar uma trajetória mesmo com goal
+            # alcançável se o braço partir de uma configuração arbitrária
+            # (confirmado no robô real: mesmo candidato falhou a partir da
+            # pose de repouso e funcionou a partir da home). home também é a
+            # pose desenhada para manter o objeto no campo de visão da câmera
+            # da mão, então isso ajuda a segmentação (Fase 1) também.
+            await self._svc.open_gripper()
+            await self._svc.move_to_home()
+
             ok, message = await self._attempt_grasp(name, verify_with_optitrack=verify)
             if ok:
                 if max_attempts > 1:
                     message += f"\n(confirmado por OptiTrack na tentativa {attempt}/{max_attempts})"
                 return message
-            if attempt < max_attempts:
-                await self._svc.open_gripper()
-                await self._svc.move_to_home()
 
         if max_attempts > 1:
             message += f"\n\nTodas as {max_attempts} tentativas falharam."
@@ -415,7 +509,6 @@ class SpotArmTool(SpotTool):
             "plan_trajectory": lambda d: f"Trajetória planejada (cuRobo): pose alvo em frame '{d.get('target_pose',{}).get('frame_id','?')}'.",
             "execute_grasp":   lambda d: f"Execução concluída. Gripper: {d.get('gripper','?')}.",
             "move_to_home":    lambda _: "Braço retornou à posição home. Gripper aberto.",
-            "move_to_observe": lambda _: "Braço em pose de observação. Câmera posicionada para segmentação.",
             "move_to_carry":   lambda _: "Braço em pose de carry. Pronto para navegar com o objeto.",
             "open_gripper":    lambda _: "Gripper aberto.",
             "close_gripper":   lambda _: "Gripper fechado.",
@@ -488,7 +581,6 @@ class SpotPerceptionTool(SpotTool):
 
     async def _verify_scene(self) -> str | list:
         """Captura o frame atual para verificação visual de tarefa pelo LLM."""
-        self._svc._ensure_ready()
         b64 = self._svc.get_camera_jpeg_b64()
         if b64 is None:
             return json.dumps({
@@ -508,32 +600,7 @@ class SpotPerceptionTool(SpotTool):
 
     async def _camera_status(self) -> str:
         """Verifica se os três streams de câmera estão disponíveis."""
-        self._svc._ensure_ready()
-        with self._svc._cam_lock:
-            has_rgb   = self._svc._latest_rgb   is not None
-            has_depth = self._svc._latest_depth is not None
-            has_info  = self._svc._latest_k_matrix is not None
-
-        status = "ok" if all([has_rgb, has_depth, has_info]) else "warning"
-        missing = [
-            t for t, ok in [("rgb", has_rgb), ("depth", has_depth), ("camera_info", has_info)]
-            if not ok
-        ]
-
-        return json.dumps({
-            "status": status,
-            "action": "camera_status",
-            "rgb_available":   has_rgb,
-            "depth_available": has_depth,
-            "camera_info_available": has_info,
-            "ready_for_grasp": all([has_rgb, has_depth, has_info]),
-            "missing_streams": missing,
-            "topics": {
-                "rgb":   "/camera/hand/image_raw",
-                "depth": "/depth/hand/image_raw",
-                "info":  "/camera/hand/camera_info",
-            },
-        })
+        return self._svc.camera_status()
 
     @staticmethod
     def _format_perception(action: str, result_json: str) -> str:
@@ -855,6 +922,7 @@ def create_spot_tools(
     location_memory: Any = None,
     skill_library: Any = None,
     staleness_policy: Any = None,
+    arm_pose_memory: Any = None,
 ) -> list[SpotTool]:
     """
     Instancia todos os tools do Spot.
@@ -868,12 +936,15 @@ def create_spot_tools(
                           Se None, cria uma com o path default.
         staleness_policy: instância de StalenessPolicy (opcional)
                           Se None, desabilitada (comportamento inalterado).
+        arm_pose_memory:  instância de ArmPoseMemory (opcional)
+                          Se None, cria uma com o path default.
 
     Returns:
         Lista com 5 tools prontos para o ToolRegistry — os quatro grupos de
         ações primitivas mais spot_skill, que compõe as ações dos outros
         quatro em skills nomeadas reutilizáveis (ver skill_tool.py).
     """
+    from roboclaw.embodied.spot.arm_pose_memory import ArmPoseMemory
     from roboclaw.embodied.spot.location_memory import LocationMemory
     from roboclaw.embodied.spot.location_staleness import StalenessPolicy
     from roboclaw.embodied.spot.skill_library import SkillLibrary
@@ -882,10 +953,11 @@ def create_spot_tools(
     lm = location_memory or LocationMemory()
     lib = skill_library or SkillLibrary()
     staleness = staleness_policy or StalenessPolicy()
+    pm = arm_pose_memory or ArmPoseMemory()
     kw = {"spot_service": spot_service, "episode_memory": episode_memory}
 
     base = SpotBaseTool(**kw)
-    arm = SpotArmTool(**kw)
+    arm = SpotArmTool(**kw, arm_pose_memory=pm)
     perception = SpotPerceptionTool(**kw)
     location = SpotLocationTool(**kw, location_memory=lm, staleness_policy=staleness)
     tool_registry = {

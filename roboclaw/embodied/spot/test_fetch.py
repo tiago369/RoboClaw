@@ -97,7 +97,7 @@ class MockSpotService:
         self.calls.append("move_to_home")
         return json.dumps({"status": "ok", "action": "move_to_home"})
 
-    async def move_arm_to_observe(self, timeout_s=15.0):
+    async def move_arm_to_observe(self, surface="table", timeout_s=15.0):
         self.calls.append("move_to_observe")
         return json.dumps({"status": "ok", "action": "move_arm_to_observe", "pose": "observe"})
 

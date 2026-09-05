@@ -314,7 +314,10 @@ async def test_full_pipeline_success():
     r = await arm.execute(action="full_grasp_pipeline", object_name="bottle")
     assert "bottle" in r
     assert "1." in r and "2." in r and "3." in r and "4." in r
-    assert svc.calls == ["segment_object", "generate_grasps", "plan_trajectory", "execute_grasp"]
+    assert svc.calls == [
+        "open_gripper", "move_to_home",
+        "segment_object", "generate_grasps", "plan_trajectory", "execute_grasp",
+    ]
     assert len(mem.stored) == 4
     assert all(e["outcome"] == "success" for e in mem.stored)
     print("✓ full_grasp_pipeline: sucesso completo (4 fases)")
@@ -374,6 +377,7 @@ async def test_full_pipeline_optitrack_confirms_success():
     r = await arm.execute(action="full_grasp_pipeline", object_name="cup")
     assert "OptiTrack" in r
     assert svc.calls == [
+        "open_gripper", "move_to_home",
         "segment_object", "generate_grasps", "plan_trajectory",
         "execute_grasp", "verify_grasp_optitrack",
     ]
