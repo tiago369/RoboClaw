@@ -76,6 +76,31 @@ class MockSpotService:
             return None
         return "ZmFrZS1qcGVn"  # base64("fake-jpeg")
 
+    def camera_status(self) -> str:
+        with self._cam_lock:
+            has_rgb   = self._latest_rgb   is not None
+            has_depth = self._latest_depth is not None
+            has_info  = self._latest_k_matrix is not None
+        status = "ok" if all([has_rgb, has_depth, has_info]) else "warning"
+        missing = [
+            t for t, ok in [("rgb", has_rgb), ("depth", has_depth), ("camera_info", has_info)]
+            if not ok
+        ]
+        return json.dumps({
+            "status": status,
+            "action": "camera_status",
+            "rgb_available":   has_rgb,
+            "depth_available": has_depth,
+            "camera_info_available": has_info,
+            "ready_for_grasp": all([has_rgb, has_depth, has_info]),
+            "missing_streams": missing,
+            "topics": {
+                "rgb":   "/camera/hand/image_raw",
+                "depth": "/depth/hand/image_raw",
+                "info":  "/camera/hand/camera_info",
+            },
+        })
+
     async def segment_object(self, object_name: str, timeout_s: float = 10.0) -> str:
         self.calls.append("segment_object")
         if self._fail_at == "segment":
@@ -465,6 +490,33 @@ async def test_verify_scene_result_not_corrupted_by_memory_context():
     assert isinstance(r, list)  # not corrupted into a string by memory-context concatenation
     print("✓ spot_perception: verify_scene — resultado multimodal intacto mesmo com memória disponível")
 
+async def test_perception_describe_scene_general_description():
+    svc = MockSpotService()
+    perc = SpotPerceptionTool(svc)
+    r = await perc.execute(action="describe_scene")
+    assert isinstance(r, list)
+    assert r[0]["type"] == "text"
+    assert "describe" in r[0]["text"].lower()
+    assert r[1]["type"] == "image_url"
+    assert r[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    print("✓ spot_perception: describe_scene — descrição geral, sem question")
+
+async def test_perception_describe_scene_with_question():
+    svc = MockSpotService()
+    perc = SpotPerceptionTool(svc)
+    r = await perc.execute(action="describe_scene", question="What color is the cup?")
+    assert isinstance(r, list)
+    assert "What color is the cup?" in r[0]["text"]
+    print("✓ spot_perception: describe_scene — pergunta específica incluída no prompt")
+
+async def test_perception_describe_scene_no_frame_available():
+    svc = MockSpotService(fail_at="camera_capture")
+    perc = SpotPerceptionTool(svc)
+    r = await perc.execute(action="describe_scene")
+    assert isinstance(r, str)
+    assert "Erro" in r or "error" in r.lower()
+    print("✓ spot_perception: describe_scene — sem frame disponível → erro")
+
 # ---------------------------------------------------------------------------
 # Testes: integração memória + factory
 # ---------------------------------------------------------------------------
@@ -554,6 +606,12 @@ async def main():
         test_perception_camera_status_missing,
         test_perception_schema,
         test_perception_unknown_action,
+        test_perception_verify_scene_returns_multimodal_result,
+        test_perception_verify_scene_no_frame_available,
+        test_verify_scene_result_not_corrupted_by_memory_context,
+        test_perception_describe_scene_general_description,
+        test_perception_describe_scene_with_question,
+        test_perception_describe_scene_no_frame_available,
         # Integração
         test_memory_hooks_all_groups,
         test_factory_names,

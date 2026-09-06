@@ -56,6 +56,7 @@ _ARM_ACTIONS = [
 _PERCEPTION_ACTIONS = [
     "camera_status",       # Verifica se câmera hand está publicando
     "verify_scene",        # Verificação visual de tarefa: captura frame para o LLM julgar o resultado
+    "describe_scene",      # Descrição livre da cena atual, ou resposta a uma pergunta específica (VQA)
 ]
 
 
@@ -528,10 +529,14 @@ class SpotPerceptionTool(SpotTool):
     Ações:
       camera_status — verifica se RGB, depth e camera_info estão disponíveis
                       (necessário antes de segment_object)
-      verify_scene  — captura o frame atual da câmera hand para o LLM julgar
-                      visualmente se o objetivo da tarefa foi realmente
-                      alcançado, não apenas se cada tool reportou sucesso
-                      (thesis S3.6.1: tool-level success != task-level success)
+      verify_scene   — captura o frame atual da câmera hand para o LLM julgar
+                       visualmente se o objetivo da tarefa foi realmente
+                       alcançado, não apenas se cada tool reportou sucesso
+                       (thesis S3.6.1: tool-level success != task-level success)
+      describe_scene — captura o frame atual pra descrição livre da cena ou
+                       pra responder uma pergunta específica sobre ela
+                       (parâmetro opcional `question`), sem o enquadramento
+                       de pós-verificação de verify_scene
     """
 
     _valid_actions = _PERCEPTION_ACTIONS
@@ -549,7 +554,11 @@ class SpotPerceptionTool(SpotTool):
             "Use verify_scene após um grasp/place para visualmente confirmar o "
             "resultado antes de reportar sucesso ao usuário — cada tool retornar "
             "'ok' não garante que o objeto foi de fato seguro/posicionado "
-            "corretamente (ele pode ter escorregado, por exemplo)."
+            "corretamente (ele pode ter escorregado, por exemplo). "
+            "Use describe_scene para descrever a cena atual livremente ou "
+            "responder uma pergunta específica sobre o que a câmera está "
+            "vendo agora (parâmetro question opcional) — não pressupõe que "
+            "uma tarefa acabou de ser executada."
         )
 
     @property
@@ -562,6 +571,14 @@ class SpotPerceptionTool(SpotTool):
                     "enum": _PERCEPTION_ACTIONS,
                     "description": "Ação de percepção.",
                 },
+                "question": {
+                    "type": "string",
+                    "description": (
+                        "Para describe_scene: pergunta específica sobre a cena atual "
+                        "(ex.: 'What color is the cup?'). Se omitido, pede uma "
+                        "descrição geral da cena."
+                    ),
+                },
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -570,6 +587,9 @@ class SpotPerceptionTool(SpotTool):
     async def _execute_action(self, action: str, kwargs: dict) -> str | list:
         if action == "verify_scene":
             return await self._verify_scene()
+
+        if action == "describe_scene":
+            return await self._describe_scene(kwargs.get("question"))
 
         if action == "camera_status":
             result = await self._camera_status()
@@ -595,6 +615,29 @@ class SpotPerceptionTool(SpotTool):
                 "achieved — not just whether each tool call reported success — "
                 "before telling the user the task succeeded."
             )},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]
+
+    async def _describe_scene(self, question: str | None) -> str | list:
+        """Captura o frame atual pra descrição livre ou VQA sobre a cena, sem
+        o enquadramento de pós-verificação de _verify_scene."""
+        b64 = self._svc.get_camera_jpeg_b64()
+        if b64 is None:
+            return json.dumps({
+                "status": "error",
+                "failure_category": FailureCategory.IMAGE_CAPTURE,
+                "error": "Nenhum frame de câmera disponível para descrever a cena.",
+            })
+        prompt = (
+            f"Current hand-camera view. Answer the following question about "
+            f"what you actually see — do not invent objects that are not "
+            f"visible: {question.strip()}"
+            if question and question.strip()
+            else "Current hand-camera view. Describe what you actually see, "
+                 "concisely — do not invent objects that are not visible."
+        )
+        return [
+            {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
         ]
 
