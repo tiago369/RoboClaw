@@ -51,6 +51,7 @@ class MockSpotService:
         self.optitrack_ready = False
         self.optitrack_max_retries = 2
         self.calls: list[str] = []
+        self.object_not_found: str | None = None
 
     def _ensure_ready(self): pass
 

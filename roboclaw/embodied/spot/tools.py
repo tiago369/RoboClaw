@@ -19,11 +19,16 @@ Integração no AgentLoop:
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from typing import Any
 
-from roboclaw.agent.tools.base import Tool
 from roboclaw.embodied.spot.failures import FailureCategory
+from roboclaw.embodied.spot.localization_tool import SpotLocalizationTool
+from roboclaw.embodied.spot.location_tool import SpotLocationTool  # noqa: F401 (re-export)
+from roboclaw.embodied.spot.pick_place import PickAndPlacePipeline
+from roboclaw.embodied.spot.spot_tool_base import SpotTool
 
 _BASE_ACTIONS = [
     "move_forward", "move_backward", "move_left", "move_right",
@@ -36,7 +41,9 @@ _ARM_ACTIONS = [
     "plan_trajectory",      # Fase 3 — cuRobo → target_pose
     "execute_grasp",        # Fase 4 — executa movimento + fecha gripper
     "full_grasp_pipeline",  # Fases 1-4 encadeadas num único tool call
-    "move_to_home",         # Move braço para home e abre gripper
+    "pick_and_place",       # Pega object_name e solta em cima de target_name
+    "place_on_surface",     # Solta o objeto segurado sobre a mesa/o chão em frente (depois de navegar)
+    "move_to_home",         # Move braço para home e abre gripper (fechado se segurando algo)
     "move_to_observe",      # Move braço para pose de observação (pré-segmentação)
     "move_to_carry",        # Move braço para pose de carry (pós-grasp, durante nav)
     "open_gripper",         # Abre gripper via /open_gripper
@@ -61,58 +68,6 @@ _PERCEPTION_ACTIONS = [
 
 
 # ---------------------------------------------------------------------------
-# Base
-# ---------------------------------------------------------------------------
-
-class SpotTool(Tool):
-    #: Overridden per subclass with its own _*_ACTIONS list.
-    _valid_actions: list[str] = []
-
-    def __init__(self, spot_service: Any, episode_memory: Any = None) -> None:
-        self._svc = spot_service
-        self._mem = episode_memory
-
-    async def execute(self, **kwargs: Any) -> str | list:
-        action = kwargs.get("action", "")
-        if action not in self._valid_actions:
-            return f"Erro: ação desconhecida '{action}' para {self.name}."
-        mem_context = self._retrieve(action, kwargs)
-        result = await self._execute_action(action, kwargs)
-        return self._append_memory(result, mem_context)
-
-    async def _execute_action(self, action: str, kwargs: dict) -> str | list:
-        raise NotImplementedError
-
-    @staticmethod
-    def _append_memory(result: str | list, mem_context: str) -> str | list:
-        # Multimodal results (e.g. visual verification images) can't be
-        # string-concatenated — only text results get memory context appended.
-        if not mem_context or not isinstance(result, str):
-            return result
-        return f"{result}\n\n{mem_context}"
-
-    def _retrieve(self, action: str, kwargs: dict) -> str:
-        """Busca experiência passada relevante (kind='task', exclui resets do EAP)."""
-        if self._mem is None:
-            return ""
-        query = f"{action} {' '.join(str(v) for v in kwargs.values())}"
-        return self._mem.retrieve(query, top_k=3, as_context_string=True, kind="task")
-
-    def _store(self, action: str, result_json: str, extra: dict | None = None) -> None:
-        if self._mem is None:
-            return
-        try:
-            data = json.loads(result_json)
-        except (json.JSONDecodeError, TypeError):
-            data = {}
-        outcome = "success" if data.get("status") == "ok" else "failed"
-        env = {k: v for k, v in data.items() if k != "status"}
-        if extra:
-            env.update(extra)
-        self._mem.store(subtask=action, outcome=outcome, env_state=env)
-
-
-# ---------------------------------------------------------------------------
 # Grupo 1: Base móvel
 # ---------------------------------------------------------------------------
 
@@ -134,6 +89,7 @@ class SpotBaseTool(SpotTool):
     """
 
     _valid_actions = _BASE_ACTIONS
+    _search_motion_actions = frozenset(_BASE_ACTIONS)
 
     @property
     def name(self) -> str:
@@ -184,7 +140,7 @@ class SpotBaseTool(SpotTool):
         elif action == "navigate_to_pose":
             if "x" not in kwargs or "y" not in kwargs:
                 return "Erro: navigate_to_pose requer x e y."
-            result = await self._svc.navigate_to_pose(
+            result = await self._navigate(
                 x=kwargs["x"], y=kwargs["y"],
                 yaw_deg=kwargs.get("yaw_deg", 0.0),
                 frame_id=kwargs.get("frame_id", "map"),
@@ -209,7 +165,10 @@ class SpotBaseTool(SpotTool):
             return f"Base rotacionada {data['direction']} {abs(data['angle_deg']):.1f}° em {data['duration_s']:.1f}s."
         if action == "navigate_to_pose":
             t = data.get("target", {})
-            return f"Navegação completa: destino ({t.get('x', 0):.2f}, {t.get('y', 0):.2f})."
+            return (
+                f"Navegação completa: destino ({t.get('x', 0):.2f}, {t.get('y', 0):.2f})."
+                + self._nav_retry_note(data)
+            )
         return result
 
 
@@ -233,7 +192,7 @@ class SpotArmTool(SpotTool):
     Controle de gripper:
       open_gripper   → /open_gripper (std_srvs/Trigger)
       close_gripper  → /close_gripper (std_srvs/Trigger)
-      move_to_home   → pose home + abre gripper
+      move_to_home   → pose home + abre gripper (mantém fechado se segurando algo)
 
     Posicionamento manual do braço (fora do pipeline de grasp):
       move_arm_forward/backward/left/right/up/down → nudge relativo do
@@ -267,10 +226,26 @@ class SpotArmTool(SpotTool):
     def description(self) -> str:
         return (
             "Controla o braço do Spot e executa o pipeline de grasp autônomo. "
-            "Para pegar um objeto: use full_grasp_pipeline com o nome do objeto. "
+            "Para pegar um objeto: use full_grasp_pipeline com o nome do objeto — "
+            "ele segmenta o que a câmera da mão vê da pose atual, então o objeto "
+            "precisa estar visível daqui (se não estiver, volte à home/move_to_observe; "
+            "não navegue a menos que o usuário peça para ir a um lugar). "
             "Fases individuais: segment_object → generate_grasps → plan_trajectory → execute_grasp. "
+            "Para colocar/empilhar um objeto em cima de outro ('put/place/stack X on Y'): "
+            "UMA chamada de pick_and_place, sem full_grasp_pipeline antes, com "
+            "object_name (o que pegar) e target_name (sobre o quê soltar) — os dois "
+            "precisam estar visíveis da pose home. "
+            "Para soltar o objeto que JÁ está na garra sobre uma superfície em frente ao robô "
+            "('put it down on the floor', 'put it on the table', depois de levá-lo até lá): "
+            "place_on_surface com surface='floor' ou 'table' — ele mede a superfície com a "
+            "profundidade, desce, abre o gripper e volta à home. Não use pick_and_place nem "
+            "open_gripper para isso: pick_and_place pega um objeto e o empilha sobre outro "
+            "objeto, e open_gripper solta de onde o braço estiver. "
             "Controle do gripper: open_gripper / close_gripper. "
-            "Retornar à posição segura: move_to_home. "
+            "Retornar à posição segura: move_to_home (abre o gripper, mas o mantém "
+            "fechado se estiver segurando um objeto). "
+            "Para levar um objeto segurado a outro lugar, só navegue: antes de a base "
+            "andar o braço vai sozinho para a pose de carry, com o gripper fechado. "
             "move_to_observe aceita surface ('table'/'drawer'/'floor', default "
             "'table') para usar a pose calibrada daquela superfície — salve-as "
             "antes com save_arm_pose(name='observe_<surface>'); sem pose salva "
@@ -281,10 +256,14 @@ class SpotArmTool(SpotTool):
             "pose absoluta explícita. Use get_arm_pose para saber onde o "
             "braço está agora, e save_arm_pose/go_to_arm_pose/list_arm_poses/"
             "delete_arm_pose para memorizar e reutilizar poses por nome. "
-            "Após um grasp/place, cada tool retornar 'ok' não garante que o "
-            "objeto foi de fato seguro ou posicionado corretamente — use "
-            "spot_perception(action=verify_scene) para confirmar visualmente "
-            "antes de reportar sucesso ao usuário."
+            "Um grasp é confirmado pela leitura do gripper que vem no resultado "
+            "(arm_f1x em rad: 'segurando algo' = pegou; 'fechou no vazio' ou "
+            "'travou quase aberto' = não pegou) — não use a câmera para isso. "
+            "pick_and_place confere a pilha sozinho (segmenta o objeto de novo e compara "
+            "o topo dele com o do alvo): 'Pilha confirmada' = empilhado; falha na "
+            "'checagem da pilha' = não ficou em cima. "
+            "Use spot_perception(action=verify_scene) só quando o resultado disser "
+            "'Pilha não medida', ou para um grasp sem leitura do gripper."
         )
 
     @property
@@ -304,6 +283,21 @@ class SpotArmTool(SpotTool):
                         "e full_grasp_pipeline. Ex: 'cup', 'bottle', 'red box'."
                     ),
                 },
+                "target_name": {
+                    "type": "string",
+                    "description": (
+                        "Para pick_and_place: objeto sobre o qual soltar object_name. "
+                        "Ex: 'blue box'."
+                    ),
+                },
+                "clearance_m": {
+                    "type": "number", "minimum": 0.0, "maximum": 0.15,
+                    "description": (
+                        "Para pick_and_place: folga vertical entre a base do objeto "
+                        "e o topo do alvo no momento de soltar, em metros (também "
+                        "para place_on_surface: base do objeto -> superfície). Default 0.03."
+                    ),
+                },
                 "close_gripper": {
                     "type": "boolean",
                     "description": (
@@ -317,7 +311,8 @@ class SpotArmTool(SpotTool):
                     "description": (
                         "Para move_to_observe: qual pose de observação usar "
                         "(pose salva 'observe_<surface>', ou default fixo se "
-                        "nenhuma foi salva ainda). Default 'table'."
+                        "nenhuma foi salva ainda). Para place_on_surface: onde "
+                        "soltar o objeto segurado ('table' ou 'floor'). Default 'table'."
                     ),
                 },
                 "step_m": {
@@ -357,6 +352,20 @@ class SpotArmTool(SpotTool):
         }
 
     async def _execute_action(self, action: str, kwargs: dict) -> str | list:
+        # Gate mecânico: um lugar stale visitado e ainda não reconfirmado
+        # visualmente bloqueia ações que assumem que o objeto/cena aqui é o
+        # que se espera — não é mais só um aviso em texto que o LLM pode
+        # escolher ignorar (ver SpotService.pending_scene_verification).
+        if action in ("full_grasp_pipeline", "pick_and_place", "segment_object") and self._svc.pending_scene_verification:
+            place = self._svc.pending_scene_verification
+            return (
+                f"Erro: '{place}' foi visitado mas está desatualizado e ainda não "
+                "foi reconfirmado visualmente. Antes de assumir que o objeto/cena "
+                "esperado ainda está aqui, chame spot_perception(action=verify_scene) "
+                "ou spot_perception(action=describe_scene) para checar, ou "
+                f"spot_location(action=confirm_location, name='{place}') se já checou."
+            )
+
         # -- Pose do braço: nudges/rotação relativa, pose absoluta e memória
         # (self-contained — trata seu próprio _store/formatação; ver arm_pose_tool.py) --
         pose_result = await self._pose_actions.dispatch(action, kwargs)
@@ -366,6 +375,16 @@ class SpotArmTool(SpotTool):
         # -- Pipeline completo --
         if action == "full_grasp_pipeline":
             return await self._run_full_pipeline(kwargs)
+        if action == "pick_and_place":
+            if not kwargs.get("object_name") or not kwargs.get("target_name"):
+                return "Erro: pick_and_place requer object_name e target_name."
+            out = await PickAndPlacePipeline(self).run(
+                kwargs["object_name"], kwargs["target_name"], kwargs.get("clearance_m", 0.03))
+            # Only a failed place leaves the object in the hand (S3 trial 144: held after "execução do place");
+            # a success or a failure before/at the grasp or at the stack check leaves the gripper empty.
+            self._svc.holding_object = out.startswith("pick_and_place falhou em") and (
+                "do place sobre" in out.splitlines()[0])
+            return out
 
         # -- Fases individuais --
         if action == "segment_object":
@@ -373,6 +392,7 @@ class SpotArmTool(SpotTool):
             if not name:
                 return "Erro: segment_object requer object_name."
             result = await self._svc.segment_object(name)
+            self._note_segmentation(name, _parse(result))
 
         elif action == "generate_grasps":
             result = await self._svc.generate_grasps()
@@ -384,6 +404,14 @@ class SpotArmTool(SpotTool):
             result = await self._svc.execute_grasp(
                 close_gripper=kwargs.get("close_gripper", True)
             )
+            d = _parse(result)
+            if kwargs.get("close_gripper", True):
+                self._note_grasp("objeto manipulado", d)
+            if d.get("status") == "ok" and d.get("holding_object") is not True:
+                # Um close confirmado por arm_f1x já é a verificação do grasp;
+                # um open (place) ou um close sem leitura do gripper pedem a
+                # confirmação visual.
+                self._svc.pending_grasp_verification = "objeto manipulado"
 
         elif action == "move_to_home":
             result = await self._svc.move_to_home()
@@ -391,8 +419,16 @@ class SpotArmTool(SpotTool):
         elif action == "move_to_carry":
             result = await self._svc.move_arm_to_carry()
 
+        elif action == "place_on_surface":
+            surface = kwargs.get("surface", "table")
+            result = await self._svc.place_on_surface(surface, kwargs.get("clearance_m", 0.03))
+            if _parse(result).get("status") == "ok":
+                self._svc.holding_object = False
+
         elif action == "open_gripper":
             result = await self._svc.open_gripper()
+            if _parse(result).get("status") == "ok":
+                self._svc.holding_object = False
 
         elif action == "close_gripper":
             result = await self._svc.close_gripper()
@@ -432,6 +468,11 @@ class SpotArmTool(SpotTool):
             # da mão, então isso ajuda a segmentação (Fase 1) também.
             await self._svc.open_gripper()
             await self._svc.move_to_home()
+            # Frame da câmera com o braço já parado na home: sem a espera, a retentativa
+            # interna (OptiTrack ligado) segmentava ~1 s depois do home com uma imagem
+            # ainda do movimento, e o grasp saía 14 cm fora (Cenário 5a trials 54/55,
+            # 2026-10-15: segunda tentativa sempre fechava no ar).
+            await asyncio.sleep(_HOME_SETTLE_S)
 
             ok, message = await self._attempt_grasp(name, verify_with_optitrack=verify)
             if ok:
@@ -452,6 +493,7 @@ class SpotArmTool(SpotTool):
         r1 = await self._svc.segment_object(name)
         self._store("segment_object", r1)
         d1 = _parse(r1)
+        self._note_segmentation(name, d1)
         if d1.get("status") != "ok":
             return False, f"Pipeline falhou na Fase 1 (segmentação): {d1.get('error')}"
         steps.append(f"Segmentação: {d1.get('points_width', '?')} pontos encontrados para '{name}'")
@@ -477,9 +519,22 @@ class SpotArmTool(SpotTool):
         r4 = await self._svc.execute_grasp(close_gripper=True)
         self._store("execute_grasp", r4)
         d4 = _parse(r4)
+        self._note_grasp(name, d4)
         if d4.get("status") != "ok":
-            return False, f"Pipeline falhou na Fase 4 (execução): {d4.get('error')}"
-        steps.append("Execução: braço movido e gripper fechado")
+            return False, f"Pipeline falhou na Fase 4 (execução): {d4.get('error')}{_gripper_evidence(d4)}"
+        if d4.get("holding_object") is False:
+            return False, (
+                f"Pipeline executou mas o gripper não segurou o objeto"
+                f"{_gripper_evidence(d4)} — '{name}' não foi pego."
+            )
+        steps.append(f"Execução: braço movido e gripper fechado{_gripper_evidence(d4)}")
+
+        # Cenário 5a (slippery): o operador puxa o objeto logo depois do close;
+        # esta pausa antes do lift (carry ou verificação OptiTrack, igual nas
+        # duas condições) dá tempo de reagir ao aviso -- o carry sozinho dura ~1 s.
+        pull_window_s = float(os.environ.get("ROBOCLAW_GRASP_PULL_WINDOW_S", "0"))
+        if pull_window_s > 0:
+            await asyncio.sleep(pull_window_s)
 
         if verify_with_optitrack:
             r5 = await self._svc.verify_grasp_optitrack()
@@ -492,11 +547,63 @@ class SpotArmTool(SpotTool):
                 f"(drift {d5.get('drift_m')}m ≤ {d5.get('tolerance_m')}m)"
             )
 
+        elif os.environ.get("ROBOCLAW_LIFT_AFTER_GRASP") == "1":
+            # Cenário 5a, verificação desligada: o mesmo lift que
+            # verify_grasp_optitrack faz, sem a medição -- as duas condições
+            # movem o braço igual depois do close e só a checagem difere.
+            # Vertical, sem girar a garra: o carry (garra de para baixo para a
+            # horizontal) derrubava o cubo pego pela ponta dos dedos (2026-10-13:
+            # yellow cube perdido em 4/5 lifts de carry, 0/4 no lift vertical).
+            r5 = await self._svc.arm_move_cartesian(dz=_POST_GRASP_LIFT_M)
+            self._store("lift_after_grasp", r5)
+            if _parse(r5).get("status") != "ok":
+                return False, f"Pipeline executou mas o lift falhou: {_parse(r5).get('error')}"
+            steps.append(f"Lift: braço subiu {_POST_GRASP_LIFT_M * 100:.0f} cm")
+
+        lifted = verify_with_optitrack or os.environ.get("ROBOCLAW_LIFT_AFTER_GRASP") == "1"
+        if lifted and d4.get("holding_object") is True:
+            # A leitura do execute_grasp é de logo após o close; um objeto que
+            # sai da garra no lift (puxado, escorregou) só aparece agora, com as
+            # garras indo ao fim de curso (Cenário 5a trial 1, 2026-10-13: o
+            # pipeline disse "pegou" com o cubo já fora da garra).
+            await asyncio.sleep(_POST_LIFT_SETTLE_S)
+            r6 = json.dumps({"status": "ok", "action": "check_gripper", **await self._svc.gripper_state()})
+            self._store("check_gripper", r6)
+            d6 = _parse(r6)
+            self._note_grasp(name, d6)
+            if d6.get("holding_object") is not True:
+                return False, (
+                    f"Pipeline executou, mas o objeto não está mais na garra depois do lift"
+                    f"{_gripper_evidence(d6)} — '{name}' não foi pego."
+                )
+            steps.append(f"Garra conferida depois do lift{_gripper_evidence(d6)}")
+
+        if not verify_with_optitrack and d4.get("holding_object") is not True:
+            # A leitura de arm_f1x (garras paradas entre fechado e aberto) é a
+            # confirmação do grasp; só sem essa leitura a confirmação é visual.
+            self._svc.pending_grasp_verification = name
+
         message = (
             f"Pipeline completo para '{name}':\n" +
             "\n".join(f"  {i+1}. {s}" for i, s in enumerate(steps))
         )
         return True, message
+
+    def _note_segmentation(self, name: str, data: dict) -> None:
+        """Objeto não encontrado → movimentos da base recusados até o fim do
+        turno (ver SpotTool._search_refusal); achado → liberado."""
+        self._svc.object_not_found = None if data.get("status") == "ok" else name
+
+    def _note_grasp(self, name: str, data: dict) -> None:
+        """Guarda o último close que não pegou nada (falha de execução ou
+        gripper vazio) — o AgentLoop anexa um aviso à resposta final que não
+        reportar a falha (trial S3 91: execute_grasp falhou e o agente disse
+        que o gripper confirmou o objeto). Um close que segurou limpa."""
+        held = data.get("status") == "ok" and data.get("holding_object") is not False
+        self._svc.failed_grasp = None if held else name
+        # Read by spot_location's go_to_location (S7 hand-off): on arrival with an empty gripper it brings the
+        # arm home so the hand camera sees the workspace; with an object held (or unknown) it leaves the arm alone.
+        self._svc.holding_object = held
 
     @staticmethod
     def _format(action: str, result_json: str) -> str:
@@ -508,9 +615,12 @@ class SpotArmTool(SpotTool):
             "segment_object":  lambda d: f"Segmentação completa: {d.get('points_width','?')} pontos de '{d.get('object_name','?')}' no frame {d.get('frame_id','?')}.",
             "generate_grasps": lambda d: f"{d.get('n_poses','?')} poses de grasp geradas pelo Contact GraspNet.",
             "plan_trajectory": lambda d: f"Trajetória planejada (cuRobo): pose alvo em frame '{d.get('target_pose',{}).get('frame_id','?')}'.",
-            "execute_grasp":   lambda d: f"Execução concluída. Gripper: {d.get('gripper','?')}.",
-            "move_to_home":    lambda _: "Braço retornou à posição home. Gripper aberto.",
+            "execute_grasp":   lambda d: f"Execução concluída. Gripper: {d.get('gripper','?')}{_gripper_evidence(d)}.",
+            "move_to_home":    lambda _: "Braço retornou à posição home. Gripper aberto (ou mantido fechado, se segurava um objeto).",
             "move_to_carry":   lambda _: "Braço em pose de carry. Pronto para navegar com o objeto.",
+            "place_on_surface": lambda d: (f"Objeto solto sobre a superfície ({d.get('surface')}): desci "
+                                           f"{d.get('descent_m')} m até {d.get('surface_z')} m (frame body), abri o "
+                                           f"gripper e voltei à home."),
             "open_gripper":    lambda _: "Gripper aberto.",
             "close_gripper":   lambda _: "Gripper fechado.",
         }
@@ -521,6 +631,20 @@ class SpotArmTool(SpotTool):
 # ---------------------------------------------------------------------------
 # Grupo 3: Percepção — status de câmera
 # ---------------------------------------------------------------------------
+
+def _note_ignored_location(result: str | list, location: str | None) -> str | list:
+    """O modelo manda `location` para verify_scene mesmo instruído a não
+    mandar (S4). O schema aceita, para não gastar um turno com "invalid
+    parameters", mas a resposta diz que foi ignorado — senão o modelo acharia
+    que comparou com a foto do lugar salvo."""
+    if not location:
+        return result
+    note = (f"(location='{location}' ignorado: esta ação só mostra a câmera atual. "
+            f"Para comparar com a foto salva do lugar, use "
+            f"spot_location(action='check_scene', name='{location}').)")
+    if isinstance(result, list):
+        return [{"type": "text", "text": note}, *result]
+    return f"{note}\n{result}"
 
 class SpotPerceptionTool(SpotTool):
     """
@@ -558,7 +682,16 @@ class SpotPerceptionTool(SpotTool):
             "Use describe_scene para descrever a cena atual livremente ou "
             "responder uma pergunta específica sobre o que a câmera está "
             "vendo agora (parâmetro question opcional) — não pressupõe que "
-            "uma tarefa acabou de ser executada."
+            "uma tarefa acabou de ser executada. Qualquer pergunta sobre o "
+            "que existe/está visível agora (ex: 'o que tem na mesa', 'o que "
+            "você está vendo') é percepção pura — vá direto para "
+            "describe_scene. Não trate um substantivo genérico na pergunta "
+            "(ex: 'mesa') como referência a um lugar salvo em spot_location, "
+            "mesmo que exista um lugar com nome parecido (ex: 'Table A'); só "
+            "use spot_location quando o comando pedir explicitamente para ir "
+            "até/navegar para um lugar. verify_scene e describe_scene só olham "
+            "a câmera atual e não aceitam location/name — para comparar com a "
+            "foto de um lugar salvo, use spot_location(action='check_scene', name=...)."
         )
 
     @property
@@ -579,17 +712,24 @@ class SpotPerceptionTool(SpotTool):
                         "descrição geral da cena."
                     ),
                 },
+                "location": {
+                    "type": "string",
+                    "description": (
+                        "Não usado: verify_scene/describe_scene só olham a câmera "
+                        "atual. Para comparar com a foto de um lugar salvo, use "
+                        "spot_location(action='check_scene', name=...)."
+                    ),
+                },
             },
             "required": ["action"],
             "additionalProperties": False,
         }
 
     async def _execute_action(self, action: str, kwargs: dict) -> str | list:
-        if action == "verify_scene":
-            return await self._verify_scene()
-
-        if action == "describe_scene":
-            return await self._describe_scene(kwargs.get("question"))
+        if action in ("verify_scene", "describe_scene"):
+            result = (await self._verify_scene() if action == "verify_scene"
+                      else await self._describe_scene(kwargs.get("question")))
+            return _note_ignored_location(result, kwargs.get("location"))
 
         if action == "camera_status":
             result = await self._camera_status()
@@ -608,6 +748,8 @@ class SpotPerceptionTool(SpotTool):
                 "failure_category": FailureCategory.IMAGE_CAPTURE,
                 "error": "Nenhum frame de câmera disponível para verificação visual.",
             })
+        self._svc.pending_scene_verification = None
+        self._svc.pending_grasp_verification = None
         return [
             {"type": "text", "text": (
                 "Current hand-camera view, captured for task-outcome verification. "
@@ -628,6 +770,8 @@ class SpotPerceptionTool(SpotTool):
                 "failure_category": FailureCategory.IMAGE_CAPTURE,
                 "error": "Nenhum frame de câmera disponível para descrever a cena.",
             })
+        self._svc.pending_scene_verification = None
+        self._svc.pending_grasp_verification = None
         prompt = (
             f"Current hand-camera view. Answer the following question about "
             f"what you actually see — do not invent objects that are not "
@@ -663,6 +807,28 @@ class SpotPerceptionTool(SpotTool):
 # Helpers
 # ---------------------------------------------------------------------------
 
+# Espera entre o fim do lift e a releitura do gripper: as garras de um objeto
+# que acabou de sair ainda estão fechando.
+_POST_LIFT_SETTLE_S = 0.5
+# Espera depois do move_to_home, antes de segmentar (ver _run_full_pipeline).
+_HOME_SETTLE_S = 1.5
+# Lift depois do grasp (Cenário 5a): o mesmo de SpotService.verify_grasp_optitrack.
+_POST_GRASP_LIFT_M = 0.15
+
+
+def _gripper_evidence(data: dict) -> str:
+    """Leitura de arm_f1x após um close (ver gripper_state.py), se houver."""
+    holding = data.get("holding_object")
+    if holding is None:
+        return ""
+    state = {
+        "holding": "segurando algo",
+        "closed_empty": "fechou no vazio",
+        "stalled_open": "travou quase aberto, sem pegar",
+    }.get(data.get("gripper_state"), "segurando algo" if holding else "não segurou nada")
+    return f" ({state}: arm_f1x={data.get('gripper_position_rad')} rad)"
+
+
 def _parse(result_json: str) -> dict:
     try:
         return json.loads(result_json)
@@ -671,290 +837,9 @@ def _parse(result_json: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Grupo 4: Localização — lugares nomeados
-# ---------------------------------------------------------------------------
-
-_LOCATION_ACTIONS = [
-    "save_location",        # salva posição atual ou coordenadas fornecidas com um nome
-    "go_to_location",       # navega para um lugar pelo nome
-    "list_locations",       # lista todos os lugares salvos
-    "save_current_as",      # salva a posição atual do robô com um nome
-    "delete_location",      # remove um lugar salvo
-    "confirm_location",     # reconfirma que um lugar salvo ainda reflete a realidade
-    "check_scene",          # compara a cena atual com a foto de referência do lugar
-]
-
-
-class SpotLocationTool(SpotTool):
-    """
-    Gerencia lugares nomeados e navega para eles.
-
-    Permite ao agente lembrar e reutilizar posições no mapa sem precisar
-    de coordenadas explícitas. Essencial para tarefas como:
-      "vá para a mesa da cozinha e traga o martelo"
-
-    Um lugar salvo é uma afirmação congelada no tempo sobre o ambiente — o
-    ambiente pode ter mudado desde então (móveis, objetos, layout). Se
-    `spot.location_staleness` estiver configurado no manifest, go_to_location
-    avisa quando o lugar não é reconfirmado há muito tempo; confirm_location
-    reseta esse relógio depois que o agente checa visualmente que o lugar
-    ainda corresponde ao que foi salvo. check_scene vai além do relógio: usa
-    a foto de referência salva em save_current_as/confirm_location para dar
-    um sinal visual de verdade sobre mudança de cena, não só uma estimativa
-    baseada em tempo decorrido.
-
-    Ações:
-      save_location     — salva (x, y, yaw_deg) com um nome descritivo
-      go_to_location    — navega até um lugar salvo pelo nome
-      list_locations    — lista todos os lugares conhecidos
-      save_current_as   — salva posição atual do robô com um nome (com foto de referência, se a câmera estiver disponível)
-      delete_location   — remove um lugar da memória
-      confirm_location  — reconfirma um lugar como atual (reseta a idade, atualiza a foto de referência se disponível)
-      check_scene       — compara a foto de referência do lugar com a câmera atual, para o LLM julgar se a cena mudou
-    """
-
-    def __init__(
-        self,
-        spot_service: Any,
-        location_memory: Any,
-        episode_memory: Any = None,
-        staleness_policy: Any = None,
-    ) -> None:
-        super().__init__(spot_service, episode_memory)
-        self._lm = location_memory
-        from roboclaw.embodied.spot.location_staleness import StalenessPolicy
-        self._staleness = staleness_policy or StalenessPolicy()
-
-    _valid_actions = _LOCATION_ACTIONS
-
-    @property
-    def name(self) -> str:
-        return "spot_location"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Gerencia lugares nomeados e navega para eles. "
-            "Use save_location para registrar uma posição com nome descritivo. "
-            "Use go_to_location para navegar até um lugar pelo nome (ex: 'mesa da cozinha'). "
-            "Use list_locations para ver todos os lugares conhecidos. "
-            "Use save_current_as para salvar onde o robô está agora. "
-            "Se go_to_location avisar que o lugar está desatualizado (stale), "
-            "use check_scene para uma comparação visual direta contra a foto "
-            "salva do lugar (mais forte que só confiar no aviso de tempo), ou "
-            "spot_perception(verify_scene) para julgar a cena atual sozinha. "
-            "Depois de confirmar, chame confirm_location para reconfirmar o lugar."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": _LOCATION_ACTIONS,
-                    "description": "Ação de localização a executar.",
-                },
-                "name": {
-                    "type": "string",
-                    "description": "Nome do lugar. Ex: 'mesa da cozinha', 'origem', 'prateleira B'.",
-                },
-                "x": {"type": "number", "description": "Coordenada X no frame map (metros)."},
-                "y": {"type": "number", "description": "Coordenada Y no frame map (metros)."},
-                "yaw_deg": {"type": "number", "description": "Orientação em graus. Default 0."},
-                "description": {
-                    "type": "string",
-                    "description": "Descrição opcional do lugar.",
-                },
-            },
-            "required": ["action"],
-            "additionalProperties": False,
-        }
-
-    async def _execute_action(self, action: str, kwargs: dict) -> str | list:
-        if action == "save_location":
-            return self._save_location(kwargs)
-
-        elif action == "go_to_location":
-            return await self._go_to_location(kwargs)
-
-        elif action == "list_locations":
-            return self._list_locations()
-
-        elif action == "save_current_as":
-            return await self._save_current_as(kwargs)
-
-        elif action == "delete_location":
-            return self._delete_location(kwargs)
-
-        elif action == "confirm_location":
-            return await self._confirm_location(kwargs)
-
-        elif action == "check_scene":
-            return await self._check_scene(kwargs)
-
-        return f"Erro: ação '{action}' não tratada."
-
-    def _save_location(self, kwargs: dict) -> str:
-        name = kwargs.get("name", "")
-        if not name:
-            return "Erro: save_location requer um name."
-        if "x" not in kwargs or "y" not in kwargs:
-            return "Erro: save_location requer x e y."
-        self._lm.save(
-            name=name,
-            x=kwargs["x"],
-            y=kwargs["y"],
-            yaw_deg=kwargs.get("yaw_deg", 0.0),
-            description=kwargs.get("description", ""),
-        )
-        return f"Lugar '{name}' salvo em ({kwargs['x']:.2f}, {kwargs['y']:.2f}, yaw={kwargs.get('yaw_deg', 0):.1f}°)."
-
-    async def _go_to_location(self, kwargs: dict) -> str:
-        name = kwargs.get("name", "")
-        if not name:
-            return "Erro: go_to_location requer um name."
-        loc = self._lm.get(name)
-        if loc is None:
-            known = [v["name"] for v in self._lm.list_all()]
-            known_str = ", ".join(f"'{n}'" for n in known) if known else "nenhum"
-            return (
-                f"Lugar '{name}' não encontrado na memória. "
-                f"Lugares conhecidos: {known_str}. "
-                f"Use save_location para registrar este lugar primeiro."
-            )
-        result = await self._svc.navigate_to_pose(
-            x=loc["x"],
-            y=loc["y"],
-            yaw_deg=loc.get("yaw_deg", 0.0),
-            frame_id=loc.get("frame_id", "map"),
-        )
-        data = _parse(result)
-        if data.get("status") == "ok":
-            self._store("go_to_location", result, {"location_name": name})
-            arrived = f"Cheguei em '{loc['name']}' ({loc['x']:.2f}, {loc['y']:.2f})."
-            if self._is_stale(loc):
-                arrived += (
-                    f"\n\nAviso: este lugar não é reconfirmado há mais de "
-                    f"{self._staleness.max_age_hours:.0f}h — o ambiente pode ter "
-                    f"mudado. Use spot_perception(verify_scene) para checar "
-                    f"visualmente antes de assumir que o que você espera "
-                    f"encontrar aqui ainda está correto, depois chame "
-                    f"confirm_location(name='{loc['name']}')."
-                )
-            return arrived
-        return f"Erro ao navegar para '{name}': {data.get('error', 'desconhecido')}"
-
-    def _is_stale(self, loc: dict) -> bool:
-        last_verified = loc.get("last_verified_at", loc.get("saved_at", 0))
-        return self._staleness.is_stale(last_verified)
-
-    def _list_locations(self) -> str:
-        locs = self._lm.list_all()
-        if not locs:
-            return "Nenhum lugar salvo ainda. Use save_location ou save_current_as para registrar posições."
-        lines = ["Lugares conhecidos:"]
-        for loc in locs:
-            desc = f" — {loc['description']}" if loc.get("description") else ""
-            stale_tag = " [desatualizado]" if self._is_stale(loc) else ""
-            lines.append(
-                f"  • '{loc['name']}': ({loc['x']:.2f}, {loc['y']:.2f}, {loc.get('yaw_deg', 0):.1f}°)"
-                f"{desc}{stale_tag}"
-            )
-        return "\n".join(lines)
-
-    async def _save_current_as(self, kwargs: dict) -> str:
-        name = kwargs.get("name", "")
-        if not name:
-            return "Erro: save_current_as requer um name."
-
-        # Tenta obter posição atual via odom
-        pos = await self._get_current_position()
-        if pos is None:
-            return (
-                "Não foi possível obter a posição atual do robô. "
-                "Use save_location com x e y explícitos."
-            )
-
-        self._lm.save(
-            name=name,
-            x=pos["x"],
-            y=pos["y"],
-            yaw_deg=pos.get("yaw_deg", 0.0),
-            description=kwargs.get("description", "salvo automaticamente"),
-            reference_image_b64=self._svc.get_camera_jpeg_b64(),
-        )
-        return (
-            f"Posição atual salva como '{name}': "
-            f"({pos['x']:.2f}, {pos['y']:.2f}, yaw={pos.get('yaw_deg', 0):.1f}°)."
-        )
-
-    def _delete_location(self, kwargs: dict) -> str:
-        name = kwargs.get("name", "")
-        if not name:
-            return "Erro: delete_location requer um name."
-        if self._lm.delete(name):
-            return f"Lugar '{name}' removido da memória."
-        return f"Lugar '{name}' não encontrado."
-
-    async def _confirm_location(self, kwargs: dict) -> str:
-        name = kwargs.get("name", "")
-        if not name:
-            return "Erro: confirm_location requer um name."
-        image = self._svc.get_camera_jpeg_b64()
-        if self._lm.mark_verified(name, reference_image_b64=image):
-            note = "" if image else " (sem foto de referência atualizada — câmera indisponível agora)"
-            return f"Lugar '{name}' reconfirmado como atual.{note}"
-        return f"Lugar '{name}' não encontrado."
-
-    async def _check_scene(self, kwargs: dict) -> str | list:
-        """Compara a foto de referência do lugar (salva em save_current_as
-        ou confirm_location) com a câmera atual — um sinal visual de
-        verdade sobre mudança de cena, complementar ao aviso baseado em
-        tempo do go_to_location (spot.location_staleness)."""
-        name = kwargs.get("name", "")
-        if not name:
-            return "Erro: check_scene requer um name."
-        loc = self._lm.get(name)
-        if loc is None:
-            return f"Lugar '{name}' não encontrado."
-
-        reference = loc.get("reference_image_b64")
-        if not reference:
-            return (
-                f"Lugar '{name}' não tem foto de referência salva ainda. "
-                "Use save_current_as ou confirm_location estando no local "
-                "para capturar uma."
-            )
-
-        current = self._svc.get_camera_jpeg_b64()
-        if not current:
-            return (
-                f"Não foi possível capturar a câmera atual para comparar com "
-                f"a referência de '{loc['name']}' — sem frame disponível agora."
-            )
-
-        return [
-            {"type": "text", "text": (
-                f"Duas imagens do lugar '{loc['name']}': a primeira é a foto de "
-                "referência salva anteriormente; a segunda é a câmera agora. "
-                "Compare visualmente e julgue se a cena mudou de forma "
-                "relevante (objetos removidos/adicionados/movidos, layout "
-                "diferente) — não apenas diferenças triviais de iluminação ou "
-                "ângulo."
-            )},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{reference}"}},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{current}"}},
-        ]
-
-    async def _get_current_position(self) -> dict | None:
-        """Posição atual do robô via /odom — delega a SpotService.get_current_pose(),
-        que também é usado pelo geofence de segurança para checar
-        movimentos relativos (não duplica mais a leitura de odom aqui)."""
-        return await self._svc.get_current_pose()
-
-
+# Grupo 4: Localização — lugares nomeados. SpotLocationTool mora em
+# location_tool.py (importado acima) para manter este módulo abaixo do
+# limite de 1000 linhas do projeto.
 # ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
@@ -966,6 +851,7 @@ def create_spot_tools(
     skill_library: Any = None,
     staleness_policy: Any = None,
     arm_pose_memory: Any = None,
+    nav_max_attempts: int | None = None,
 ) -> list[SpotTool]:
     """
     Instancia todos os tools do Spot.
@@ -981,11 +867,14 @@ def create_spot_tools(
                           Se None, desabilitada (comportamento inalterado).
         arm_pose_memory:  instância de ArmPoseMemory (opcional)
                           Se None, cria uma com o path default.
+        nav_max_attempts: tentativas de navigate_to_pose por navegação
+                          (spot.navigation.max_attempts). Se None, mantém
+                          o default de SpotTool (2); 1 desliga o retry.
 
     Returns:
-        Lista com 5 tools prontos para o ToolRegistry — os quatro grupos de
+        Lista com 6 tools prontos para o ToolRegistry — os cinco grupos de
         ações primitivas mais spot_skill, que compõe as ações dos outros
-        quatro em skills nomeadas reutilizáveis (ver skill_tool.py).
+        cinco em skills nomeadas reutilizáveis (ver skill_tool.py).
     """
     from roboclaw.embodied.spot.arm_pose_memory import ArmPoseMemory
     from roboclaw.embodied.spot.location_memory import LocationMemory
@@ -1003,11 +892,22 @@ def create_spot_tools(
     arm = SpotArmTool(**kw, arm_pose_memory=pm)
     perception = SpotPerceptionTool(**kw)
     location = SpotLocationTool(**kw, location_memory=lm, staleness_policy=staleness)
+    localization = SpotLocalizationTool(**kw, location_memory=lm)
     tool_registry = {
         "spot_base": base,
         "spot_arm": arm,
         "spot_perception": perception,
         "spot_location": location,
+        "spot_localization": localization,
     }
+    # Comma-separated tool names to leave out of a session (e.g. spot_localization
+    # for grasping sessions run without AMCL, where a permanently "degraded"
+    # verdict sent the agent into relocalize loops instead of the task).
+    disabled = {n.strip() for n in os.environ.get("ROBOCLAW_DISABLED_SPOT_TOOLS", "").split(",") if n.strip()}
+    tool_registry = {name: t for name, t in tool_registry.items() if name not in disabled}
     skill = SpotSkillTool(**kw, skill_library=lib, tool_registry=tool_registry)
-    return [base, arm, perception, location, skill]
+    tools = [*tool_registry.values(), skill]
+    if nav_max_attempts is not None:
+        for tool in tools:
+            tool._nav_max_attempts = max(1, int(nav_max_attempts))
+    return tools

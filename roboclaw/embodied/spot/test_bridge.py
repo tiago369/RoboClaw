@@ -170,6 +170,7 @@ class MockSpotService:
 
     def __init__(self):
         self.calls: list[tuple] = []
+        self.object_not_found: str | None = None
 
     async def _ok(self, action: str, **data) -> str:
         self.calls.append((action, data))

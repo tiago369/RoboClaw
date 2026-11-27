@@ -58,8 +58,15 @@ class MockSpotService:
         self._latest_depth = object()
         self._latest_k_matrix = object()
         self.calls: list[str] = []
+        self.pending_scene_verification: str | None = None
+        self.pending_grasp_verification: str | None = None
+        self.object_not_found: str | None = None
+        self.failed_grasp: str | None = None
 
     def _ensure_ready(self): pass
+
+    async def get_current_pose(self):
+        return self._odom_pos
 
     async def navigate_to_pose(self, x, y, yaw_deg=0.0, frame_id="map", timeout_s=60.0):
         self.calls.append("navigate_to_pose")
@@ -427,11 +434,13 @@ def test_skill_file_exists():
     content = skill_path.read_text(encoding="utf-8")
     assert "name: spot-fetch" in content
     assert "full_grasp_pipeline" in content
-    assert "move_to_observe" in content
-    assert "move_to_carry" in content
     assert "go_to_location" in content
     assert "save_current_as" in content
-    print("✓ SKILL.md: existe e contém todas as etapas do fluxo de fetch")
+    # 2026-10-02: no observe/carry steps (full_grasp_pipeline goes home itself; the arm goes to carry
+    # by itself before the base moves), and "origem" only when the object is brought back
+    assert "carry pose by itself" in content
+    assert "Skip this step for any other request" in content
+    print("✓ SKILL.md: existe e contém as etapas do fluxo de fetch")
 
 
 # ---------------------------------------------------------------------------

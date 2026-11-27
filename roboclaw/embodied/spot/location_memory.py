@@ -10,7 +10,7 @@ Exemplos:
     lm = LocationMemory()
     lm.save("mesa da cozinha", x=3.2, y=1.5, yaw_deg=90.0)
     loc = lm.get("mesa")        # busca parcial case-insensitive
-    lm.save_current("origem")   # salva posição atual (via odom)
+    lm.save_current("origem")   # salva posição atual (frame map)
 """
 from __future__ import annotations
 
@@ -75,15 +75,14 @@ class LocationMemory:
 
     def mark_verified(self, name: str, reference_image_b64: str | None = None) -> bool:
         """Reconfirma um lugar existente — reseta `last_verified_at` para
-        agora sem alterar posição/descrição. Usado depois que o agente
-        visualmente confirma que o lugar ainda corresponde à realidade
-        (tipicamente via spot_perception(verify_scene) ou
-        spot_location(check_scene) após navegar até lá).
+        agora sem alterar posição nem descrição.
 
-        Se `reference_image_b64` for fornecida, também atualiza a foto de
-        referência do lugar (a posição não muda, então, ao contrário de
-        `save()`, uma foto antiga é mantida se nenhuma nova for fornecida —
-        ainda é melhor que nenhuma referência).
+        `reference_image_b64` só é gravada se o lugar ainda não tem foto de
+        referência (ex.: criado por save_location, com coordenadas). Uma foto
+        existente nunca é trocada aqui — só por `save()` (save_current_as): o
+        agente às vezes reconfirma uma cena que na verdade mudou (S4 rodada 2,
+        trials 20/22/32/42), e trocar a foto nesse caso faria a cena alterada
+        virar a referência de todas as comparações seguintes.
 
         Retorna False se o lugar não existe.
         """
@@ -91,7 +90,7 @@ class LocationMemory:
         if key not in self._data:
             return False
         self._data[key]["last_verified_at"] = time.time()
-        if reference_image_b64 is not None:
+        if not self._data[key].get("reference_image_b64"):
             self._data[key]["reference_image_b64"] = reference_image_b64
         self._persist()
         return True
@@ -99,20 +98,25 @@ class LocationMemory:
     def get(self, name: str) -> dict | None:
         """
         Busca um lugar por nome (parcial, case-insensitive).
-        Retorna o dict com x, y, yaw_deg, frame_id ou None se não encontrado.
+        Retorna o dict com x, y, yaw_deg, frame_id, ou None se não encontrado
+        OU se o termo casar por substring com mais de um lugar (ambíguo —
+        ver find_matches, que expõe os candidatos pra quem chamou decidir
+        em vez de navegar pro primeiro da iteração do dict silenciosamente).
         """
         key = name.lower().strip()
 
-        # Exact match
         if key in self._data:
             return self._data[key]
 
-        # Partial match — retorna o primeiro que contém o termo
-        for k, v in self._data.items():
-            if key in k or k in key:
-                return v
+        matches = self.find_matches(name)
+        return matches[0] if len(matches) == 1 else None
 
-        return None
+    def find_matches(self, name: str) -> list[dict]:
+        """Lugares cujo nome casa por substring (case-insensitive) com *name*,
+        nos dois sentidos. Usado por get() para checar ambiguidade e por
+        quem chama para listar candidatos quando get() retorna None."""
+        key = name.lower().strip()
+        return [v for k, v in self._data.items() if key in k or k in key]
 
     def delete(self, name: str) -> bool:
         key = name.lower().strip()

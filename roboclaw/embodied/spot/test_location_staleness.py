@@ -56,6 +56,10 @@ class MockSpotService:
     def __init__(self, camera_available: bool = True):
         self.calls: list[str] = []
         self._camera_available = camera_available
+        self.pending_scene_verification: str | None = None
+        self.pending_grasp_verification: str | None = None
+        self.object_not_found: str | None = None
+        self.failed_grasp: str | None = None
 
     def _ensure_ready(self): pass
 
@@ -69,6 +73,10 @@ class MockSpotService:
         self.calls.append("navigate_to_pose")
         return json.dumps({"status": "ok", "action": "navigate_to_pose",
                            "target": {"x": x, "y": y, "yaw_deg": yaw_deg}})
+
+    async def move_to_home(self, timeout_s: float = 35.0) -> str:
+        self.calls.append("move_to_home")
+        return json.dumps({"status": "ok", "action": "move_to_home"})
 
 
 def _tmp_location_memory() -> LocationMemory:
@@ -188,6 +196,31 @@ async def test_go_to_location_no_warning_when_fresh():
     assert "Aviso" not in r
     print("✓ go_to_location: lugar recém-salvo -> sem aviso")
 
+async def test_go_to_location_empty_gripper_brings_arm_home():
+    """S7 hand-off: arriving with nothing in the gripper, the arm goes home after the navigation."""
+    svc = MockSpotService()
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0)
+    tool = SpotLocationTool(svc, location_memory=lm, staleness_policy=StalenessPolicy(enabled=False))
+    r = await tool.execute(action="go_to_location", name="mesa")
+    text = r if isinstance(r, str) else r[0]["text"]
+    assert svc.calls == ["navigate_to_pose", "move_to_home"], svc.calls
+    assert "Braço levado à home" in text, text
+    print("✓ go_to_location: garra vazia -> braço à home ao chegar")
+
+async def test_go_to_location_holding_leaves_arm_in_carry():
+    """S7 hand-off: carrying an object, arrival does not move the arm (an extra move can drop it)."""
+    svc = MockSpotService()
+    svc.holding_object = True
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0)
+    tool = SpotLocationTool(svc, location_memory=lm, staleness_policy=StalenessPolicy(enabled=False))
+    r = await tool.execute(action="go_to_location", name="mesa")
+    text = r if isinstance(r, str) else r[0]["text"]
+    assert svc.calls == ["navigate_to_pose"], svc.calls
+    assert "Braço levado à home" not in text, text
+    print("✓ go_to_location: segurando objeto -> braço fica em carry")
+
 async def test_confirm_location_clears_future_staleness():
     svc = MockSpotService()
     lm = _tmp_location_memory()
@@ -205,6 +238,51 @@ async def test_confirm_location_clears_future_staleness():
     r2 = await tool.execute(action="go_to_location", name="mesa")
     assert "Aviso" not in r2
     print("✓ confirm_location: reconfirmar remove o aviso na próxima navegação")
+
+async def test_go_to_location_stale_sets_pending_scene_verification():
+    svc = MockSpotService()
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0)
+    _age_location(lm, "mesa", hours_ago=48.0)
+    policy = StalenessPolicy(enabled=True, max_age_hours=24.0)
+    tool = SpotLocationTool(svc, location_memory=lm, staleness_policy=policy)
+
+    await tool.execute(action="go_to_location", name="mesa")
+    assert svc.pending_scene_verification == "mesa"
+    print("✓ go_to_location: lugar stale -> seta pending_scene_verification no SpotService")
+
+async def test_go_to_location_fresh_leaves_pending_scene_verification_unset():
+    svc = MockSpotService()
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0)
+    policy = StalenessPolicy(enabled=True, max_age_hours=24.0)
+    tool = SpotLocationTool(svc, location_memory=lm, staleness_policy=policy)
+
+    await tool.execute(action="go_to_location", name="mesa")
+    assert svc.pending_scene_verification is None
+    print("✓ go_to_location: lugar recém-salvo -> não seta pending_scene_verification")
+
+async def test_confirm_location_clears_pending_scene_verification():
+    svc = MockSpotService()
+    svc.pending_scene_verification = "mesa"
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0)
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    await tool.execute(action="confirm_location", name="mesa")
+    assert svc.pending_scene_verification is None
+    print("✓ confirm_location: limpa pending_scene_verification no SpotService")
+
+async def test_check_scene_success_clears_pending_scene_verification():
+    svc = MockSpotService(camera_available=True)
+    svc.pending_scene_verification = "mesa"
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=1.0, reference_image_b64="foto-referencia")
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    await tool.execute(action="check_scene", name="mesa")
+    assert svc.pending_scene_verification is None
+    print("✓ check_scene: sucesso limpa pending_scene_verification no SpotService")
 
 async def test_confirm_location_unknown_name():
     svc = MockSpotService()
@@ -247,16 +325,18 @@ async def test_confirm_location_updates_reference_image_when_available():
     assert lm.get("mesa")["reference_image_b64"] is not None
     print("✓ confirm_location: captura foto de referência quando a câmera está disponível")
 
-async def test_confirm_location_keeps_old_image_when_camera_unavailable():
-    svc = MockSpotService(camera_available=False)
+async def test_confirm_location_never_overwrites_existing_reference():
+    """S4 rodada 2 (trials 20/22/32/42): o agente reconfirmou cenas alteradas;
+    se confirm_location trocasse a foto, a cena alterada virava a referência."""
+    svc = MockSpotService(camera_available=True)
     lm = _tmp_location_memory()
     lm.save("mesa", x=1.0, y=1.0, reference_image_b64="foto-antiga")
     tool = SpotLocationTool(svc, location_memory=lm)
 
     r = await tool.execute(action="confirm_location", name="mesa")
-    assert "câmera indisponível" in r
-    assert lm.get("mesa")["reference_image_b64"] == "foto-antiga"  # preservada, não apagada
-    print("✓ confirm_location: sem câmera agora -> mantém a foto antiga em vez de apagar")
+    assert "reconfirmado" in r
+    assert lm.get("mesa")["reference_image_b64"] == "foto-antiga"
+    print("✓ confirm_location: nunca troca uma foto de referência existente")
 
 async def test_check_scene_no_reference_yet():
     svc = MockSpotService()
@@ -352,6 +432,115 @@ async def test_factory_wires_staleness_policy():
 # Runner
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Testes: comparação automática ao chegar, gate de distância, navegação
+# ---------------------------------------------------------------------------
+
+class _ScriptedNavService(MockSpotService):
+    """navigate_to_pose devolve as respostas da lista em ordem e registra o timeout."""
+    def __init__(self, responses: list[dict], pose: dict | None = None):
+        super().__init__()
+        self._responses = list(responses)
+        self._pose = pose if pose is not None else {"x": 1.0, "y": 2.0, "yaw_deg": 0.0}
+        self.timeouts: list[float] = []
+
+    async def get_current_pose(self) -> dict | None:
+        return self._pose
+
+    async def navigate_to_pose(self, x, y, yaw_deg=0.0, frame_id="map", timeout_s=60.0) -> str:
+        self.calls.append("navigate_to_pose")
+        self.timeouts.append(timeout_s)
+        return json.dumps(self._responses.pop(0))
+
+_NAV_OK = {"status": "ok", "action": "navigate_to_pose", "target": {}}
+_NAV_TIMEOUT = {"status": "error", "failure_category": "timeout",
+                "error": "Navegação não terminou em 60s — goal cancelado"}
+_NAV_ABORTED = {"status": "error", "failure_category": "planning",
+                "error": "Nav2 não chegou ao alvo (status ABORTED)"}
+
+async def test_check_scene_refused_when_far_from_location():
+    svc = MockSpotService(camera_available=True)  # pose (1, 2)
+    svc.pending_scene_verification = "doca"
+    lm = _tmp_location_memory()
+    lm.save("doca", x=4.0, y=-3.0, reference_image_b64="foto-referencia")
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    r = await tool.execute(action="check_scene", name="doca")
+    assert isinstance(r, str) and "recusada" in r
+    assert svc.pending_scene_verification == "doca"  # recusa não conta como verificação
+    print("✓ check_scene: robô a mais de 1 m do lugar -> comparação recusada")
+
+async def test_go_to_location_with_reference_returns_comparison():
+    svc = MockSpotService(camera_available=True)
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=2.0, reference_image_b64="foto-referencia")
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    r = await tool.execute(action="go_to_location", name="mesa")
+    assert isinstance(r, list)
+    assert "Cheguei" in r[0]["text"]
+    assert sum(1 for part in r if part["type"] == "image_url") == 2
+    print("✓ go_to_location: lugar com foto de referência -> compara automaticamente ao chegar")
+
+async def test_go_to_location_stale_without_reference_points_to_valid_call():
+    svc = MockSpotService()
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=2.0)
+    _age_location(lm, "mesa", hours_ago=48.0)
+    policy = StalenessPolicy(enabled=True, max_age_hours=24.0)
+    tool = SpotLocationTool(svc, location_memory=lm, staleness_policy=policy)
+
+    r = await tool.execute(action="go_to_location", name="mesa")
+    assert "spot_perception(action='verify_scene')" in r
+    print("✓ go_to_location: aviso sem foto aponta para spot_perception(action='verify_scene')")
+
+async def test_navigation_retries_once_after_failure():
+    svc = _ScriptedNavService([_NAV_TIMEOUT, _NAV_OK])
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=2.0)
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    r = await tool.execute(action="go_to_location", name="mesa")
+    assert "Cheguei" in r
+    assert svc.calls.count("navigate_to_pose") == 2
+    print("✓ navegação: primeira tentativa falha -> segunda tentativa automática")
+
+async def test_navigation_both_attempts_fail_reports_exact_errors():
+    svc = _ScriptedNavService([_NAV_TIMEOUT, _NAV_ABORTED])
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=2.0)
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    r = await tool.execute(action="go_to_location", name="mesa")
+    assert "Navegação não terminou em 60s" in r
+    assert "status ABORTED" in r
+    print("✓ navegação: duas falhas -> erro com a mensagem exata de cada tentativa")
+
+async def test_navigation_geofence_block_not_retried():
+    blocked = {"status": "error", "failure_category": "out_of_bounds", "error": "geofence"}
+    svc = _ScriptedNavService([blocked])
+    lm = _tmp_location_memory()
+    lm.save("mesa", x=1.0, y=2.0)
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    await tool.execute(action="go_to_location", name="mesa")
+    assert svc.calls.count("navigate_to_pose") == 1
+    print("✓ navegação: bloqueio do geofence não é repetido")
+
+async def test_navigation_timeout_scales_with_distance():
+    svc = _ScriptedNavService([_NAV_OK, _NAV_OK], pose={"x": 0.0, "y": 0.0, "yaw_deg": 0.0})
+    lm = _tmp_location_memory()
+    lm.save("perto", x=0.5, y=0.0)
+    lm.save("longe", x=6.8, y=0.0)
+    tool = SpotLocationTool(svc, location_memory=lm)
+
+    await tool.execute(action="go_to_location", name="perto")
+    await tool.execute(action="go_to_location", name="longe")
+    assert svc.timeouts[0] < svc.timeouts[1]
+    assert svc.timeouts[1] > 60.0
+    print("✓ navegação: timeout do Nav2 cresce com a distância até o alvo")
+
+
 async def main():
     print("=" * 62)
     print("Spot Location Staleness — testes isolados")
@@ -369,15 +558,21 @@ async def main():
         test_resaving_location_also_resets_clock,
     ]
     async_tests = [
+        test_go_to_location_empty_gripper_brings_arm_home,
+        test_go_to_location_holding_leaves_arm_in_carry,
         test_go_to_location_no_warning_when_disabled,
         test_go_to_location_warns_when_stale,
         test_go_to_location_no_warning_when_fresh,
+        test_go_to_location_stale_sets_pending_scene_verification,
+        test_go_to_location_fresh_leaves_pending_scene_verification_unset,
         test_confirm_location_clears_future_staleness,
+        test_confirm_location_clears_pending_scene_verification,
+        test_check_scene_success_clears_pending_scene_verification,
         test_confirm_location_unknown_name,
         test_save_current_as_captures_reference_image_when_available,
         test_save_current_as_no_image_when_camera_unavailable,
         test_confirm_location_updates_reference_image_when_available,
-        test_confirm_location_keeps_old_image_when_camera_unavailable,
+        test_confirm_location_never_overwrites_existing_reference,
         test_check_scene_no_reference_yet,
         test_check_scene_unknown_location,
         test_check_scene_returns_both_images_when_available,
@@ -385,6 +580,13 @@ async def main():
         test_list_locations_shows_stale_tag,
         test_confirm_location_schema_present,
         test_factory_wires_staleness_policy,
+        test_check_scene_refused_when_far_from_location,
+        test_go_to_location_with_reference_returns_comparison,
+        test_go_to_location_stale_without_reference_points_to_valid_call,
+        test_navigation_retries_once_after_failure,
+        test_navigation_both_attempts_fail_reports_exact_errors,
+        test_navigation_geofence_block_not_retried,
+        test_navigation_timeout_scales_with_distance,
     ]
 
     failed = 0
