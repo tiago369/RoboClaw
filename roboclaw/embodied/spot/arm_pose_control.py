@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from typing import Any
 
 from roboclaw.embodied.spot.failures import FailureCategory
@@ -27,6 +28,17 @@ from roboclaw.embodied.spot.orientation import euler_deg_to_quat, quat_multiply,
 # arm_ee_frame em grasp_action_client.py).
 _ARM_BASE_FRAME = "body"
 _ARM_EE_FRAME = "hand"
+
+# Posições do hand (frame body) em que a base pode andar sem mover o braço:
+# recolhido (stow do driver, medido no robô em 2026-10-02) e a pose de carry
+# (move_to_carry). Fora delas o braço está estendido e vai para o carry antes.
+_STOW_POSITION = (0.554, 0.0, 0.261)
+# (0.4, 0, 0.3) até 2026-10-02: com a garra nivelada o braço do Spot não chega
+# tão perto do corpo -- parou em (0.570, 0.0, 0.320), 17 cm do alvo, e o
+# grasping_service esperou os 30 s e devolveu falha (S3 trial 117). Este é o
+# ponto que ele alcança: logo acima do stow, garra para frente.
+_CARRY_POSITION = (0.57, 0.0, 0.32)
+_SAFE_POSE_TOLERANCE_M = 0.04
 
 
 class ArmPoseController:
@@ -47,7 +59,7 @@ class ArmPoseController:
         'body' via TF. Retorna None se a transform ainda não estiver
         disponível (TF não publicando ou lookup falhou) — não é um erro, é
         "pose desconhecida agora", mesmo padrão de SpotService.get_current_pose
-        (base, via odom).
+        (base, via TF map → body).
 
         Usado por move_cartesian/rotate_ee para calcular a pose alvo a partir
         da atual, e pelo spot_arm tool para reportar/memorizar a posição do
@@ -154,16 +166,73 @@ class ArmPoseController:
         return await self._send_pose(
             position, orientation, timeout_s, "move_arm_to_observe", gripper_position=1.0)
 
+    async def move_to_home(self, timeout_s: float = 35.0) -> str:
+        """Move o braço para a home — baixa, câmera da mão apontada para a
+        mesa (pose "test_arm" salva pelo usuário; z 0.199 -> 0.497 em
+        2026-10-01: de 0.199 a câmera cortava os cubos das pontas).
+
+        Abre o gripper, exceto se ele estiver segurando algo (leitura de
+        arm_f1x): abrir na home soltava o objeto de ~50 cm de altura
+        (S3, 2026-10-01) — com navegação + manipulação o agente volta à home
+        com o objeto na mão antes de andar."""
+        holding = self._svc._gripper_state.holding_check()["holding_object"] is True
+        result = await self._send_home(holding, timeout_s)
+        if json.loads(result)["status"] == "ok":
+            return result
+        # Saindo da pose de carry, o braço chegou à posição da home com o punho
+        # a ~70° em vez de ~89° e ficou preso ali, tentativa após tentativa
+        # (S3, 2026-10-02): a configuração de juntas não alcançava a orientação.
+        # Uma postura fixa de juntas do driver zera o punho; daí a home de novo.
+        reset = json.loads(await self._svc.reset_arm_posture(holding))
+        if reset["status"] != "ok":
+            return result
+        return await self._send_home(holding, timeout_s)
+
+    async def _send_home(self, holding: bool, timeout_s: float) -> str:
+        return await self._send_pose(
+            (0.703, -0.0002, 0.497), euler_deg_to_quat(117.4, 88.8, 117.4), timeout_s,
+            "move_to_home", gripper_position=0.0 if holding else 1.0)
+
     async def move_to_carry(self, timeout_s: float = 35.0) -> str:
         """
         Move o braço para a pose de carry — posição compacta e segura
         para transportar o objeto durante a navegação sem colidir com
         obstáculos ou desestabilizar o Spot.
         """
-        position = (0.4, 0.0, 0.3)
+        position = _CARRY_POSITION
         orientation = (0.0, 0.0, 0.0, 1.0)
         return await self._send_pose(
             position, orientation, timeout_s, "move_arm_to_carry", gripper_position=0.0)
+
+    async def carry_for_base_motion(self, timeout_s: float = 35.0) -> str | None:
+        """Leva o braço à pose de carry antes de a base andar, se o hand não
+        estiver recolhido nem já em carry: estendido à frente (home/observe/
+        grasp em x ~0.7 m), o braço e o objeto batem em obstáculos que o Nav2
+        não vê. Decide pela pose lida via TF, não por um registro dos comandos
+        enviados -- o bridge reinicia com o braço onde ele estiver (na home,
+        ao fim de cada trial do S3). None = pode andar; senão a resposta JSON
+        de erro (pose desconhecida ou carry falhou: a base não anda)."""
+        pose = await self.get_pose()
+        if pose is None:
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                "error": "Movimento da base recusado: pose do braço desconhecida "
+                         "(TF 'body'->'hand' não publicando).",
+            })
+        hand = (pose["x"], pose["y"], pose["z"])
+        if any(math.dist(hand, safe) <= _SAFE_POSE_TOLERANCE_M
+               for safe in (_STOW_POSITION, _CARRY_POSITION)):
+            return None
+        result = json.loads(await self.move_to_carry(timeout_s))
+        if result["status"] == "ok":
+            return None
+        return json.dumps({
+            "status": "error", "failure_category": FailureCategory.PLANNING,
+            "error": (
+                "Movimento da base recusado: o braço estava estendido e não foi "
+                f"possível levá-lo à pose de carry ({result.get('error')})."
+            ),
+        })
 
     async def _send_pose(
         self,
