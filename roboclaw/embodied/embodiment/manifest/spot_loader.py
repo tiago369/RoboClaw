@@ -191,3 +191,20 @@ def load_staleness_policy(manifest_path: str | pathlib.Path | None = None):
         enabled=cfg.get("enabled", False),
         max_age_hours=cfg.get("max_age_hours", 24.0),
     )
+
+
+def load_nav_max_attempts(manifest_path: str | pathlib.Path | None = None) -> int:
+    """
+    Carrega "spot.navigation.max_attempts" do manifest — quantas vezes
+    SpotTool._navigate chama navigate_to_pose antes de devolver a falha ao
+    agente.
+
+    Default 2 (uma repetição interna), mesmo comportamento de antes deste
+    bloco existir; 1 desliga o retry interno. Lido no processo das tools
+    (gateway/cli), não no ros-bridge — o retry mora na camada de tool.
+    """
+    from roboclaw.embodied.spot.spot_tool_base import _NAV_MAX_ATTEMPTS
+
+    manifest = load_spot_manifest(manifest_path)
+    cfg = manifest.get("spot", {}).get("navigation", {})
+    return max(1, int(cfg.get("max_attempts", _NAV_MAX_ATTEMPTS)))

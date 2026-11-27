@@ -25,6 +25,9 @@ class FailureCategory:
                                             # safety_guard.py)
     TASK_INCOMPLETE = "task_incomplete"    # every tool reported success, but task-level visual
                                             # verification found the objective wasn't actually met
+    LOCALIZATION = "localization"          # laser scan does not match the map (robot mislocalized):
+                                            # base motion refused, or Nav2 "succeeded" at the wrong
+                                            # place — see navigation.py / localization_monitor.py
 
 
 ALL_CATEGORIES = [
@@ -37,4 +40,5 @@ ALL_CATEGORIES = [
     FailureCategory.TIMEOUT,
     FailureCategory.OUT_OF_BOUNDS,
     FailureCategory.TASK_INCOMPLETE,
+    FailureCategory.LOCALIZATION,
 ]

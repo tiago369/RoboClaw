@@ -47,6 +47,13 @@ def load_optitrack_config() -> OptiTrackConfig:
     )
 
 
+def load_adherence_ok() -> float:
+    """spot.localization.adherence_ok_pct (percent, default 60) as the fraction
+    LocalizationMonitor compares against. Read once, when the bridge starts."""
+    cfg = _load_manifest().get("spot", {}).get("localization", {})
+    return float(cfg.get("adherence_ok_pct", 60.0)) / 100.0
+
+
 def load_safety_bounds() -> SafetyBounds:
     cfg = _load_manifest().get("spot", {}).get("safety", {})
     return SafetyBounds(

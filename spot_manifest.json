@@ -153,6 +153,15 @@
       "_comment": "Saved locations older than max_age_hours since last reconfirmation get a staleness warning from spot_location(go_to_location), prompting a visual re-check instead of trusting a possibly-outdated saved pose. Disabled by default.",
       "enabled": false,
       "max_age_hours": 24.0
+    },
+
+    "navigation": {
+      "_comment": "max_attempts = navigate_to_pose calls per navigation request (spot_base navigate_to_pose, spot_location go_to_location) before the failure is returned to the agent. 2 = one internal retry after a timeout / Nav2 ABORTED (geofence OUT_OF_BOUNDS and degraded LOCALIZATION are never retried); 1 = no internal retry, recovery is left entirely to the agent.",
+      "max_attempts": 2
+    },
+    "localization": {
+      "_comment": "adherence_ok_pct = minimum laser-to-map adherence (% of /scan endpoints on occupied /map cells) for the localization verdict 'ok'; below it base motion is refused and an arrival is reported as mislocalized. Dry run 2026-09-25: 77-88% with the right pose, 12-27% with a 0.8-1.3 m error. Lower it only where the environment has changed since the map (S5b 2026-09-28: 37-40% on arrival with the right pose); read by the ros-bridge at startup.",
+      "adherence_ok_pct": 60
     }
   }
 }
