@@ -138,8 +138,47 @@ class GraspTrajectoryPlanner:
         _INCOMING_GRIPPER_DEPTH_M = 0.1034  # GraspGen/Robotiq 2F-140, NOT Panda
         _SPOT_GRIPPER_DEPTH_M = 0.28
         _GRIPPER_DEPTH_OFFSET_M = _SPOT_GRIPPER_DEPTH_M - _INCOMING_GRIPPER_DEPTH_M
-        _STATIC_JAW_HORIZONTAL_PULLBACK_M = 0.05
+        # Same XY fix as grasp_pipeline's cu_robo_node.py (2026-10-01, which
+        # takes priority -- keep the two in sync): the goal's XY comes from
+        # the candidate's grasp center, 0.195m along its own (up to 15deg
+        # tilted) approach axis from the wrist (`depth` of GraspGen's
+        # config/grippers/robotiq_2f_140.yaml), not from the wrist itself.
+        # Keeping the wrist's XY while forcing the approach vertical put the
+        # hand ~6.8cm off a 6.5cm cube on the real robot. The 5cm horizontal
+        # pull-back that used to follow is gone too: it moved the hand toward
+        # the body origin, off the object, and cu_robo_node dropped its own
+        # version of it at the same time.
+        #
+        # Z is left at the raw candidate's: cu_robo_node now applies the
+        # Spot depth correction itself (-_GRIPPER_DEPTH_OFFSET_M in z, since
+        # 2026-08-26), so the old +offset here cancelled it and left the hand
+        # at the raw wrist height, ~17cm above where the direct pipeline
+        # (which grasped correctly on 2026-10-01) puts it. PlacePlanner adds
+        # the offset back to its place poses for the same reason.
+        _GRASP_CENTER_DEPTH_M = 0.195
+        # Grasp goal raised 1 cm (2026-10-02, user request): the fingers hit the table before
+        # reaching the goal (S3 hands stalled 1-3 cm above it). Place poses replace z with their
+        # own height (PlacePlanner.plan), so this only moves grasps.
+        # 1 -> 2 cm (2026-10-07, user request): the gripper still went into the table.
+        # 2 -> 5 cm (2026-10-07, user request, after trial 130): still hitting the table.
+        # 5 -> 4 cm (2026-10-07, user request, after S3 trial 146): 5 cm grasped too high.
+        _GRASP_LIFT_M = 0.04
         approach_dir = np.array([0.0, 0.0, -1.0])  # fixed straight-down, in body frame
+        # The goal's height above is still GraspGen's wrist height, which varies with the candidate
+        # (contact point anywhere along the faces, approach tilted up to ~15 deg) -- once the approach
+        # is forced vertical that spread lands as the hand's height: 56 mm on the same red cube in
+        # the same scene (2026-10-13), and the high ones grasp only the top edge, closing empty or
+        # slipping on the lift (Scenario 5a: 26% empty closes that day vs 4-6% on 10-02..10-09;
+        # cube misses at 72-83 mm above the table). So the height is bounded by the segmented
+        # object itself: hand at most _MAX_ABOVE_TOP_M above its top, and at least
+        # _MIN_ABOVE_TABLE_M above its bottom (the table, which the fingers hit before the 4 cm lift
+        # above). cu_robo_node then lowers the goal by _GRIPPER_DEPTH_OFFSET_M, so the bounds are
+        # set on the goal it will send.
+        # 15 -> 5 mm (2026-10-13, 6 test grasps): 0/6 empty closes, but the 2 grasps at +15..+17 mm
+        # slipped on the lift (shallow, edge grasps); the deeper ones (+2, -16 mm) held.
+        _MAX_ABOVE_TOP_M = 0.010
+        _MIN_ABOVE_TABLE_M = 0.055
+        extent = self.cloud_z_extent_body(transform)
 
         corrected_poses = []
         for candidate in self._svc._last_grasp_poses.poses[:5]:
@@ -181,16 +220,20 @@ class GraspTrajectoryPlanner:
             # on the real robot as the ~0.36m overshoot that made
             # plan_trajectory reject every candidate as unreachable.
             position = np.array([pose_in_body.position.x, pose_in_body.position.y, pose_in_body.position.z])
-            pulled_back = position - _GRIPPER_DEPTH_OFFSET_M * approach_dir
+            pulled_back = position.copy()
+            o = pose_in_body.orientation
+            raw_approach = ScipyRotation.from_quat([o.x, o.y, o.z, o.w]).apply([0.0, 0.0, 1.0])
+            pulled_back[:2] = (position + _GRASP_CENTER_DEPTH_M * raw_approach)[:2]
 
-            horizontal = pulled_back[:2]
-            horizontal_dist = np.linalg.norm(horizontal)
-            if horizontal_dist > 1e-6:
-                pulled_back[:2] -= _STATIC_JAW_HORIZONTAL_PULLBACK_M * (horizontal / horizontal_dist)
+            goal_z = pulled_back[2] + _GRASP_LIFT_M
+            if extent is not None:
+                bottom, top = extent
+                goal_z = min(goal_z, top + _MAX_ABOVE_TOP_M + _GRIPPER_DEPTH_OFFSET_M)
+                goal_z = max(goal_z, bottom + _MIN_ABOVE_TABLE_M + _GRIPPER_DEPTH_OFFSET_M)
 
             corrected = Pose()
             corrected.position.x, corrected.position.y, corrected.position.z = (
-                float(pulled_back[0]), float(pulled_back[1]), float(pulled_back[2])
+                float(pulled_back[0]), float(pulled_back[1]), float(goal_z)
             )
             corrected.orientation.x, corrected.orientation.y = float(send_qx), float(send_qy)
             corrected.orientation.z, corrected.orientation.w = float(send_qz), float(send_qw)
@@ -372,6 +415,19 @@ class GraspTrajectoryPlanner:
         svc._ensure_ready()
         svc._ensure_grasp_clients()
 
+        built = self.body_candidates()
+        if isinstance(built, str):
+            return built
+        transform, poses = built
+        self._write_debug_visualization(transform, poses)
+        return await self.request_plan(poses, timeout_s)
+
+    def body_candidates(self):
+        """Top-5 candidatos de generate_grasps() já corrigidos para o Spot e
+        no frame body, mais o TF câmera->body usado. Retorna (transform,
+        poses) ou o JSON de erro. Também usado por PlacePlanner para fixar os
+        candidatos do objeto-alvo do place antes do braço sair da home."""
+        svc = self._svc
         if not hasattr(svc, "_last_grasp_poses") or svc._last_grasp_poses is None:
             return json.dumps({
                 "status": "error",
@@ -391,8 +447,30 @@ class GraspTrajectoryPlanner:
                 "error": f"TF lookup falhou ({source_frame} -> body): {e}",
             })
 
-        object_avg_z = self._object_average_z()
+        return transform, self._corrected_candidates(transform, self._object_average_z())
 
+    def cloud_z_extent_body(self, transform) -> tuple[float, float] | None:
+        """(z mínimo, z máximo) da última nuvem segmentada no frame body —
+        base e topo do objeto como a câmera o viu."""
+        from sensor_msgs_py import point_cloud2
+        from scipy.spatial.transform import Rotation as ScipyRotation
+        import numpy as np
+
+        pc_data = point_cloud2.read_points(
+            self._svc._last_segmented_points, field_names=("x", "y", "z"), skip_nans=True
+        )
+        if pc_data.size == 0:
+            return None
+        points = np.column_stack([pc_data["x"], pc_data["y"], pc_data["z"]]).astype(np.float64)
+        t = transform.transform.translation
+        q = transform.transform.rotation
+        z_body = ScipyRotation.from_quat([q.x, q.y, q.z, q.w]).apply(points)[:, 2] + t.z
+        return float(z_body.min()), float(z_body.max())
+
+    async def request_plan(self, poses, timeout_s: float) -> str:
+        """Pede ao cuRobo o primeiro candidato alcançável entre `poses`
+        (frame body) e guarda-o em _last_target_pose para execute_grasp."""
+        svc = self._svc
         # Top-5, mesma convenção usada no resumo de generate_grasps() — limita
         # o pior caso de latência (cu_robo_node tenta cada candidato em
         # ordem, e cada tentativa de trajopt pode levar ~10-20s).
@@ -401,8 +479,7 @@ class GraspTrajectoryPlanner:
         candidate_poses = PoseArray()
         candidate_poses.header.frame_id = "body"
         candidate_poses.header.stamp = svc._node.get_clock().now().to_msg()
-        candidate_poses.poses = self._corrected_candidates(transform, object_avg_z)
-        self._write_debug_visualization(transform, candidate_poses.poses)
+        candidate_poses.poses = poses
 
         if not svc._curobo_client.wait_for_service(timeout_sec=timeout_s):
             return json.dumps({
