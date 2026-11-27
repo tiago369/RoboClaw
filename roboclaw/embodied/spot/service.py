@@ -14,16 +14,69 @@ Também expõe controle direto de base e câmera para o AgentLoop.
 from __future__ import annotations
 
 import asyncio
+import time
 import json
 import threading
 from typing import Any
 
 from roboclaw.embodied.spot.arm_pose_control import ArmPoseController
 from roboclaw.embodied.spot.grasp_trajectory import GraspTrajectoryPlanner
+from roboclaw.embodied.spot.gripper_state import GripperStateMonitor
+from roboclaw.embodied.spot.place_planner import PlacePlanner
+from roboclaw.embodied.spot.surface_place import SurfacePlacer
 from roboclaw.embodied.spot.failures import FailureCategory
 from roboclaw.embodied.spot.image_encoding import encode_rgb_jpeg_b64
+from roboclaw.embodied.spot.localization_monitor import ADHERENCE_OK, LocalizationMonitor
+from roboclaw.embodied.spot.navigation import Navigator
+from roboclaw.embodied.spot.grasp_offset_injection import GraspOffsetInjector
+from roboclaw.embodied.spot.occlusion_injection import OcclusionInjector
 from roboclaw.embodied.spot.optitrack import GraspCoMotionVerifier, OptiTrackConfig
+from roboclaw.embodied.spot.relocalizer import Relocalizer
+from roboclaw.embodied.spot.orientation import quat_to_euler_deg
 from roboclaw.embodied.spot.safety_guard import SafetyBounds, project_local_displacement
+
+# Frames de localização da base: o global_frame do Nav2 e o robot_base_frame
+# (ver nav2_params.yaml do container navigation).
+_MAP_FRAME = "map"
+_BASE_FRAME = "body"
+# segment_object: o Gemini é chamado de novo enquanto responder sem o objeto
+# ([]), até este tempo total; só então conta como falha de segmentação (pedido
+# do usuário, 2026-10-02 -- antes eram 3 chamadas). O limite existe porque um
+# objeto que não está na mesa (trials incorrect_assumption) nunca é achado.
+# 60 -> 90 s com 3 -> 5 chamadas (2026-10-13, Cenário 5a): 37% dos acertos do
+# S3/S7 vieram numa repetição, e o 'red cube' esgotava as 3 em ~46% das buscas.
+_SEGMENTATION_BUDGET_S = 90.0
+# ... e no máximo este número de chamadas (2026-10-07, pedido do usuário a partir
+# do S3 trial 133): um objeto ausente gastava ~29 chamadas por busca e esgotava
+# a cota gratuita do Gemini (20/dia por projeto) em um único trial.
+_SEGMENTATION_MAX_ATTEMPTS = 5
+# Lift da verificação OptiTrack (verify_grasp_optitrack), igual ao de tools.py _POST_GRASP_LIFT_M.
+_OPTITRACK_LIFT_M = 0.15
+# Espera entre uma resposta sem o objeto e a próxima pergunta (2026-10-07, pedido
+# do usuário depois do S3 trial 144): o Gemini errou o cubo vermelho visível nas 3
+# perguntas seguidas dos trials 134/139/143/144; a nova pergunta usa um quadro
+# novo da câmera.
+_SEGMENTATION_RETRY_WAIT_S = 10.0
+# Os [] do Gemini se repetem para o mesmo texto (erros correlacionados), então
+# cada repetição pergunta de outro jeito: o nome, o nome visto de cima (a câmera
+# da mão olha a mesa de cima: um cubo aparece como um quadrado) e o nome com a
+# forma trocada por um sinônimo; depois o ciclo recomeça. O episódio grava qual
+# texto achou o objeto (segmentation_query).
+_SEGMENTATION_SHAPE_SYNONYMS = {"cube": "block", "block": "cube", "profile": "bar"}
+
+
+def _segmentation_queries(object_name: str) -> list[str]:
+    synonym = " ".join(_SEGMENTATION_SHAPE_SYNONYMS.get(w, w) for w in object_name.split())
+    queries = [object_name, f"{object_name}, seen from directly above", synonym]
+    return list(dict.fromkeys(queries))
+
+
+# frame_id da nuvem vazia que gemini_segmentation.py devolve quando os retries
+# de 503 (ou as chaves de quota) se esgotam -- falha de API, não do modelo.
+_GEMINI_UNAVAILABLE_FRAME_ID = "gemini_unavailable"
+# Idem quando todas as chaves deram 429 (quota diária esgotada): repetir só
+# gasta tempo -- o loop abaixo fez 393 chamadas em 60 s em 2026-10-07.
+_GEMINI_QUOTA_FRAME_ID = "gemini_quota_exhausted"
 
 
 class SpotServiceError(Exception):
@@ -43,6 +96,7 @@ class SpotService:
         node_name: str = "roboclaw_spot_node",
         optitrack_config: OptiTrackConfig | None = None,
         safety_bounds: SafetyBounds | None = None,
+        adherence_ok: float | None = None,
     ) -> None:
         self._node_name = node_name
         self._node: Any = None
@@ -56,6 +110,11 @@ class SpotService:
         self._tf_buffer: Any = None
         self._tf_listener: Any = None
         self._optitrack_verifier: GraspCoMotionVerifier | None = None
+        # Injeção de offset do Cenário 5a (ver grasp_offset_injection.py)
+        self._grasp_offset_injector = GraspOffsetInjector()
+        # Injeção de oclusão do Cenário 5a (ver occlusion_injection.py)
+        self._occlusion_injector = OcclusionInjector()
+        self._last_segmented_object: str | None = None
 
         # Geofence de navegação (opcional — ver safety_guard.py)
         self._safety_bounds = safety_bounds or SafetyBounds()
@@ -80,6 +139,9 @@ class SpotService:
         # Gripper clients — std_srvs/Trigger
         self._open_gripper_client: Any = None
         self._close_gripper_client: Any = None
+        # Posturas fixas de juntas do próprio driver (ver reset_arm_posture).
+        self._arm_stow_client: Any = None
+        self._arm_carry_client: Any = None
 
         # Último estado de gripper comandado (0.0 fechado .. 1.0 aberto).
         # Preservado nos deslocamentos/rotações relativas do braço (arm_move_cartesian,
@@ -88,6 +150,27 @@ class SpotService:
         # precisa ser reenviado; reenviar o último valor é o equivalente a "não mexer".
         self._last_gripper_position: float = 1.0
 
+        # Gates de verificação da tarefa em curso — mecânicos, não apenas
+        # avisos em texto que o LLM pode escolher ignorar:
+        #   pending_scene_verification: nome do lugar visitado que está stale
+        #     e ainda não foi reconfirmado visualmente. Enquanto setado,
+        #     SpotArmTool recusa segment_object/full_grasp_pipeline.
+        #   pending_grasp_verification: nome do objeto de um grasp/place que
+        #     teve sucesso no hardware mas nunca foi checado por
+        #     spot_perception(verify_scene/describe_scene). Enquanto setado,
+        #     o AgentLoop força uma verificação antes de aceitar a resposta
+        #     final do turno como definitiva.
+        # Ambos são limpos por spot_perception(verify_scene/describe_scene).
+        self.pending_scene_verification: str | None = None
+        self.pending_grasp_verification: str | None = None
+        #   object_not_found: objeto cuja segmentação falhou neste turno —
+        #     spot_base recusa movimentos (ver SpotTool._search_refusal).
+        #   failed_grasp: objeto do último close que não segurou nada — o
+        #     AgentLoop avisa se a resposta final não reportar a falha.
+        # Estes dois o AgentLoop limpa a cada mensagem nova do usuário.
+        self.object_not_found: str | None = None
+        self.failed_grasp: str | None = None
+
         # Pose do braço — leitura via TF e comando via grasping_service,
         # extraído para arm_pose_control.py (ver docstring do módulo).
         self._arm_pose = ArmPoseController(self)
@@ -95,6 +178,24 @@ class SpotService:
         # Fase 3 do pipeline de grasp (plan_trajectory) — extraído para
         # grasp_trajectory.py (ver docstring do módulo).
         self._grasp_trajectory = GraspTrajectoryPlanner(self)
+
+        # Place em cima de outro objeto (pick_and_place) e abertura real do
+        # gripper via /joint_states — ver place_planner.py / gripper_state.py.
+        self._place = PlacePlanner(self)
+        self._surface_place = SurfacePlacer(self)
+        # hand z at the last grasp minus the grasped object's bottom (body frame): how far below the hand the held
+        # object hangs, for place_on_surface after the base moved (SurfacePlacer). None = no grasp recorded.
+        self._held_hang_m: float | None = None
+        self._gripper_state = GripperStateMonitor()
+        # Pose do hand (TF body→hand) lida ao fim do último execute_grasp.
+        self._last_achieved_pose: dict | None = None
+
+        # Localização (aderência do laser ao mapa), relocalização do AMCL e
+        # navegação Nav2 com checagem de localização — ver os módulos.
+        self._localization = LocalizationMonitor(
+            self, ADHERENCE_OK if adherence_ok is None else adherence_ok)
+        self._relocalizer = Relocalizer(self, self._localization)
+        self._navigator = Navigator(self, self._localization)
 
     # ------------------------------------------------------------------
     # Inicialização ROS2 (lazy)
@@ -137,6 +238,9 @@ class SpotService:
         from std_srvs.srv import Trigger
         self._open_gripper_client  = self._node.create_client(Trigger, "/open_gripper")
         self._close_gripper_client = self._node.create_client(Trigger, "/close_gripper")
+        self._arm_stow_client      = self._node.create_client(Trigger, "/arm_stow")
+        self._arm_carry_client     = self._node.create_client(Trigger, "/arm_carry")
+        self._gripper_state.attach(self._node)
 
         # TF — usado tanto pela leitura de pose do braço (get_arm_pose) quanto,
         # se configurado, pela verificação de grasp via OptiTrack (mesmo
@@ -248,7 +352,7 @@ class SpotService:
     async def segment_object(
         self,
         object_name: str,
-        timeout_s: float = 10.0,
+        timeout_s: float = 90.0,
     ) -> str:
         """
         Fase 1 — Percepção: segmenta o objeto pelo nome.
@@ -263,20 +367,6 @@ class SpotService:
         self._ensure_ready()
         self._ensure_grasp_clients()
 
-        with self._cam_lock:
-            rgb   = self._latest_rgb
-            depth = self._latest_depth
-            k     = self._latest_k_matrix
-
-        if not all([rgb, depth, k]):
-            return json.dumps({
-                "status": "error",
-                "failure_category": FailureCategory.IMAGE_CAPTURE,
-                "error": "Dados de câmera não disponíveis. Verifique os tópicos "
-                         "/camera/hand/image, /depth_registered/hand/image e "
-                         "/camera/hand/camera_info.",
-            })
-
         if not self._seg_client.wait_for_service(timeout_sec=timeout_s):
             return json.dumps({
                 "status": "error",
@@ -286,41 +376,94 @@ class SpotService:
 
         from grasp_pipeline_interfaces.srv import ThreeDSegmentator
         from std_msgs.msg import String
-        req = ThreeDSegmentator.Request()
-        req.rgb_img   = rgb
-        req.depth_img = depth
-        req.k_matrix  = k
-        name_msg = String()
-        name_msg.data = object_name
-        req.object_name = name_msg
 
-        try:
-            future = self._seg_client.call_async(req)
-            res = await self._await_future(future, timeout_s)
-        except asyncio.TimeoutError:
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "segment_object timed out",
-            })
+        # Repete enquanto o Gemini responde sem o objeto (falha do modelo), até
+        # _SEGMENTATION_BUDGET_S; só depois disso conta como falha de
+        # segmentação. Falha de API (503/quota esgotados no nó: frame_id
+        # gemini_unavailable) volta na hora, marcada, pois é infraestrutura e
+        # não entra na contagem.
+        deadline = time.monotonic() + _SEGMENTATION_BUDGET_S
+        queries = _segmentation_queries(object_name)
+        attempt = 0
+        while True:
+            attempt += 1
+            query = queries[(attempt - 1) % len(queries)]
+            with self._cam_lock:
+                rgb   = self._latest_rgb
+                depth = self._latest_depth
+                k     = self._latest_k_matrix
 
-        if not res.segmented_points or res.segmented_points.width == 0:
-            return json.dumps({
-                "status": "error",
-                "failure_category": FailureCategory.SEGMENTATION,
-                "error": f"Objeto '{object_name}' não encontrado ou nenhum ponto segmentado.",
-            })
+            if not all([rgb, depth, k]):
+                return json.dumps({
+                    "status": "error",
+                    "failure_category": FailureCategory.IMAGE_CAPTURE,
+                    "error": "Dados de câmera não disponíveis. Verifique os tópicos "
+                             "/camera/hand/image, /depth_registered/hand/image e "
+                             "/camera/hand/camera_info.",
+                })
 
-        # Guarda internamente para uso na fase seguinte
-        self._last_segmented_points = res.segmented_points
+            req = ThreeDSegmentator.Request()
+            req.rgb_img   = rgb
+            req.depth_img = depth
+            req.k_matrix  = k
+            name_msg = String()
+            name_msg.data = query
+            req.object_name = name_msg
 
-        return json.dumps({
+            try:
+                future = self._seg_client.call_async(req)
+                res = await self._await_future(future, timeout_s)
+            except asyncio.TimeoutError:
+                return json.dumps({
+                    "status": "error", "failure_category": FailureCategory.TIMEOUT,
+                    "error": "segment_object timed out",
+                })
+
+            if res.segmented_points and res.segmented_points.width > 0:
+                break
+            if res.segmented_points and res.segmented_points.header.frame_id in (
+                    _GEMINI_UNAVAILABLE_FRAME_ID, _GEMINI_QUOTA_FRAME_ID):
+                return json.dumps({
+                    "status": "error",
+                    "failure_category": FailureCategory.SEGMENTATION,
+                    "gemini_unavailable": True,
+                    "error": "Gemini indisponível (API 503/quota esgotados) — falha de "
+                             "infraestrutura, não de segmentação.",
+                })
+            if time.monotonic() >= deadline or attempt >= _SEGMENTATION_MAX_ATTEMPTS:
+                return json.dumps({
+                    "status": "error",
+                    "failure_category": FailureCategory.SEGMENTATION,
+                    "error": f"Objeto '{object_name}' não encontrado ou nenhum ponto segmentado "
+                             f"({attempt} tentativas).",
+                })
+            await asyncio.sleep(_SEGMENTATION_RETRY_WAIT_S)
+
+        # Cenário 5a (occluded): a primeira segmentação que acha o objeto sai
+        # com parte da nuvem removida (ver occlusion_injection.py)
+        cloud = res.segmented_points
+        occlusion = self._occlusion_injector.take()
+        injected = None
+        if occlusion is not None:
+            cloud, injected = occlusion.apply(cloud)
+
+        # Guarda internamente para uso na fase seguinte (e o nome, para o frame OptiTrack)
+        self._last_segmented_points = cloud
+        self._last_segmented_object = object_name
+
+        result = {
             "status": "ok",
             "action": "segment_object",
             "object_name": object_name,
-            "points_width": res.segmented_points.width,
-            "points_height": res.segmented_points.height,
-            "frame_id": res.segmented_points.header.frame_id,
-        })
+            "points_width": cloud.width,
+            "points_height": cloud.height,
+            "frame_id": cloud.header.frame_id,
+            "segmentation_attempts": attempt,
+            "segmentation_query": query,
+        }
+        if injected is not None:
+            result["injected_occlusion"] = injected
+        return json.dumps(result)
 
     async def generate_grasps(self, timeout_s: float = 300.0) -> str:
         """
@@ -416,7 +559,7 @@ class SpotService:
     async def execute_grasp(
         self,
         close_gripper: bool = True,
-        timeout_s: float = 35.0,
+        timeout_s: float = 45.0,
     ) -> str:
         """
         Fase 4 — Execução: move o braço e fecha o gripper.
@@ -448,8 +591,10 @@ class SpotService:
         from control_msgs.msg import GripperCommand
         from grasp_pipeline_interfaces.srv import Grasping
 
+        # Só um close consome a injeção do 5a: a soltura do pick_and_place não é o grasp testado.
+        injection = self._grasp_offset_injector.take() if close_gripper else None
         req = Grasping.Request()
-        req.arm_command = self._last_target_pose
+        req.arm_command = injection.apply(self._last_target_pose) if injection else self._last_target_pose
 
         g_cmd = GripperCommand()
         g_cmd.position   = 0.0 if close_gripper else 1.0
@@ -463,81 +608,88 @@ class SpotService:
             future = self._grasping_client.call_async(req)
             res = await self._await_future(future, timeout_s)
         except asyncio.TimeoutError:
+            res = None
+
+        # Pose alcançada lida em sucesso E em falha: grasping_service só
+        # devolve success com o hand já dentro de 2cm/0.35rad do alvo, então
+        # medir só nos sucessos truncaria E_pos/E_rot nessas tolerâncias.
+        self._last_achieved_pose = await self._arm_pose.get_pose()
+        achieved = {"achieved_pose": self._last_achieved_pose}
+        if injection:
+            achieved["injected_offset"] = injection.record(req.arm_command)
+
+        if res is None:
             return json.dumps({
                 "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "execute_grasp timed out",
+                "error": "execute_grasp timed out", **achieved,
             })
 
         if not res.success:
+            # A leitura do gripper vai junto também na falha: sem ela o agente
+            # (trial S3 91) tomou "segurando algo" de episódios antigos como
+            # resultado deste close.
             return json.dumps({
                 "status": "error",
                 "failure_category": action_category,
                 "error": "Execução falhou — verifique o arm controller e o gripper.",
+                **achieved,
+                **(self._gripper_state.holding_check() if close_gripper else {}),
             })
 
+        held = self._gripper_state.holding_check() if close_gripper else {}
+        self._held_hang_m = None
+        if close_gripper and held.get("holding_object") is True and self._last_achieved_pose:
+            self._held_hang_m = self._grasped_object_hang(self._last_achieved_pose["z"])
         return json.dumps({
             "status": "ok",
             "action": "execute_grasp",
             "gripper": "closed" if close_gripper else "open",
+            **achieved,
+            **held,
         })
+
+    def _grasped_object_hang(self, hand_z: float) -> float | None:
+        """hand_z - bottom of the last segmented cloud (the object just grasped), both in body; None if unknown."""
+        try:
+            from rclpy.time import Time
+            frame = self._last_segmented_points.header.frame_id
+            transform = self._tf_buffer.lookup_transform("body", frame, Time())
+            extent = self._grasp_trajectory.cloud_z_extent_body(transform)
+        except Exception:
+            return None
+        return None if extent is None else hand_z - extent[0]
+
+    async def place_on_surface(self, surface: str = "table", clearance_m: float = 0.03,
+                               timeout_s: float = 35.0) -> str:
+        """Solta o objeto segurado sobre a mesa/o chão em frente ao robô (ver SurfacePlacer)."""
+        self._ensure_ready()
+        return await self._surface_place.place(surface, clearance_m, timeout_s)
+
+    def capture_place_target(self, target_name: str) -> str:
+        """Fixa os candidatos/altura do alvo do place (ver PlacePlanner)."""
+        return self._place.capture_target(target_name)
+
+    def check_stack(self, object_name: str) -> str:
+        """Confere, pela nuvem segmentada, se o objeto ficou sobre o alvo (ver PlacePlanner)."""
+        return self._place.check_stack(object_name)
+
+    def capture_held_object(self) -> str:
+        """Fixa a base do objeto a pegar, antes do pick (ver PlacePlanner)."""
+        return self._place.capture_held()
+
+    async def plan_place(self, clearance_m: float = 0.03, timeout_s: float = 90.0) -> str:
+        """Planeja o place sobre o alvo capturado, a partir da altura do hand
+        no último grasp (ver PlacePlanner.plan)."""
+        if self._last_achieved_pose is None:
+            return json.dumps({
+                "status": "error", "failure_category": FailureCategory.PLANNING,
+                "error": "Pose do grasp desconhecida — execute_grasp não leu o TF body→hand.",
+            })
+        return await self._place.plan(self._last_achieved_pose["z"], clearance_m, timeout_s)
 
     async def move_to_home(self, timeout_s: float = 35.0) -> str:
-        """
-        Move braço para a pose home e abre o gripper.
-        Usa grasping_service com a home pose hardcoded do state_machine_node.
-        """
-        self._ensure_ready()
-        self._ensure_grasp_clients()
-
-        if not self._grasping_client.wait_for_service(timeout_sec=timeout_s):
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "grasping_service indisponível",
-            })
-
-        from control_msgs.msg import GripperCommand
-        from geometry_msgs.msg import PoseStamped
-        from grasp_pipeline_interfaces.srv import Grasping
-        from roboclaw.embodied.spot.orientation import euler_deg_to_quat
-
-        # Updated from the "test_arm" saved pose — a low, downward-aimed
-        # position that keeps the box in the hand camera's view, rather than
-        # the arm's original 0.5/0.5 upright default.
-        home_qx, home_qy, home_qz, home_qw = euler_deg_to_quat(117.4, 88.8, 117.4)
-
-        home = PoseStamped()
-        home.header.frame_id = "body"
-        home.pose.position.x = 0.703
-        home.pose.position.y = -0.0002
-        home.pose.position.z = 0.199
-        home.pose.orientation.x = home_qx
-        home.pose.orientation.y = home_qy
-        home.pose.orientation.z = home_qz
-        home.pose.orientation.w = home_qw
-
-        req = Grasping.Request()
-        req.arm_command = home
-        g_cmd = GripperCommand()
-        g_cmd.position   = 1.0   # aberto
-        g_cmd.max_effort = 10.0
-        req.gripper_command = g_cmd
-        self._last_gripper_position = g_cmd.position
-
-        try:
-            future = self._grasping_client.call_async(req)
-            res = await self._await_future(future, timeout_s)
-        except asyncio.TimeoutError:
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "move_to_home timed out",
-            })
-
-        return json.dumps({
-            "status": "ok" if res.success else "error",
-            "action": "move_to_home",
-            **({"failure_category": FailureCategory.PLANNING,
-                "error": "Falha ao mover para home"} if not res.success else {}),
-        })
+        """Move o braço para a home (ver ArmPoseController.move_to_home)."""
+        return await self._arm_pose.move_to_home(timeout_s)
 
     async def open_gripper(self, timeout_s: float = 5.0) -> str:
         """Abre o gripper via /open_gripper (std_srvs/Trigger)."""
@@ -545,6 +697,17 @@ class SpotService:
         self._last_gripper_position = 1.0
         return await self._call_trigger(
             self._open_gripper_client, "open_gripper", timeout_s, FailureCategory.PLACE)
+
+    async def reset_arm_posture(self, holding: bool, timeout_s: float = 20.0) -> str:
+        """Leva o braço a uma postura fixa de juntas do driver: o carry do Spot
+        se a garra segura algo, senão o stow. Zera a configuração do punho
+        quando um comando cartesiano fica preso (ver ArmPoseController.move_to_home)."""
+        self._ensure_ready()
+        if holding:
+            return await self._call_trigger(
+                self._arm_carry_client, "arm_carry", timeout_s, FailureCategory.PLANNING)
+        return await self._call_trigger(
+            self._arm_stow_client, "arm_stow", timeout_s, FailureCategory.PLANNING)
 
     async def close_gripper(self, timeout_s: float = 5.0) -> str:
         """Fecha o gripper via /close_gripper (std_srvs/Trigger)."""
@@ -572,6 +735,9 @@ class SpotService:
     async def rotate(self, angle_deg: float) -> str:
         import math
         self._ensure_ready()
+        blocked = await self._navigator.motion_block()
+        if blocked is not None:
+            return blocked
         from geometry_msgs.msg import Twist
         omega = 0.5
         angle_rad = math.radians(angle_deg)
@@ -586,53 +752,17 @@ class SpotService:
 
     async def navigate_to_pose(self, x: float, y: float, yaw_deg: float = 0.0,
                                 frame_id: str = "map", timeout_s: float = 60.0) -> str:
-        self._ensure_ready()
+        """Navega via Nav2 (ver navigation.Navigator)."""
+        return await self._navigator.navigate_to_pose(x, y, yaw_deg, frame_id, timeout_s)
 
-        in_bounds, reason = self._safety_bounds.check(x, y)
-        if not in_bounds:
-            return json.dumps({
-                "status": "error",
-                "action": "navigate_to_pose",
-                "failure_category": FailureCategory.OUT_OF_BOUNDS,
-                "error": f"Navegação bloqueada pelo geofence de segurança: {reason}",
-            })
+    async def localization_status(self) -> dict:
+        """Aderência do laser ao mapa + veredito ok/degraded (ver LocalizationMonitor)."""
+        return await self._localization.status()
 
-        import math
-        try:
-            from nav2_msgs.action import NavigateToPose as Nav2Goal
-            from rclpy.action import ActionClient
-        except ImportError:
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "nav2_msgs não disponível",
-            })
-
-        client = ActionClient(self._node, Nav2Goal, "/navigate_to_pose")
-        if not client.wait_for_server(timeout_sec=5.0):
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": "Nav2 não disponível",
-            })
-
-        goal = Nav2Goal.Goal()
-        goal.pose.header.frame_id = frame_id
-        goal.pose.pose.position.x = float(x)
-        goal.pose.pose.position.y = float(y)
-        half = math.radians(yaw_deg) / 2.0
-        goal.pose.pose.orientation.z = math.sin(half)
-        goal.pose.pose.orientation.w = math.cos(half)
-
-        try:
-            future = client.send_goal_async(goal)
-            await self._await_future(future, timeout_s)
-        except asyncio.TimeoutError:
-            return json.dumps({
-                "status": "error", "failure_category": FailureCategory.TIMEOUT,
-                "error": f"Navegação timeout após {timeout_s}s",
-            })
-
-        return json.dumps({"status": "ok", "action": "navigate_to_pose",
-                           "target": {"x": x, "y": y, "yaw_deg": yaw_deg}})
+    async def relocalize(self, method: str = "auto", x: float | None = None,
+                         y: float | None = None, yaw_deg: float | None = None) -> dict:
+        """Relocaliza o AMCL e verifica o resultado (ver relocalizer.Relocalizer)."""
+        return await self._relocalizer.relocalize(method, x, y, yaw_deg)
 
     # ------------------------------------------------------------------
     # Helpers internos
@@ -640,6 +770,10 @@ class SpotService:
 
     async def _move_linear(self, vx: float = 0.0, vy: float = 0.0) -> str:
         self._ensure_ready()
+
+        blocked = await self._navigator.motion_block()
+        if blocked is not None:
+            return blocked
 
         if self._safety_bounds.ready:
             blocked = await self._check_linear_move_geofence(vx, vy)
@@ -670,7 +804,7 @@ class SpotService:
     async def _check_linear_move_geofence(self, vx: float, vy: float) -> str | None:
         """Checa um deslocamento relativo (vx, vy, referencial do robô)
         contra o geofence, projetando a posição final a partir do pose
-        atual via odom. Retorna a resposta JSON de erro se deve bloquear,
+        atual (TF map → body). Retorna a resposta JSON de erro se deve bloquear,
         ou None se pode prosseguir.
 
         Só chamado quando `self._safety_bounds.ready` — diferente do
@@ -689,7 +823,7 @@ class SpotService:
                 "failure_category": FailureCategory.TIMEOUT,
                 "error": (
                     "Geofence de segurança ativo, mas não foi possível confirmar "
-                    "a posição atual via /odometry — movimento recusado por "
+                    "a posição atual via TF map → body — movimento recusado por "
                     "precaução (não é possível verificar se ficaria fora dos "
                     "limites)."
                 ),
@@ -708,10 +842,16 @@ class SpotService:
         return None
 
     async def get_current_pose(self) -> dict | None:
-        """Lê a posição atual do robô via /odometry (uma leitura pontual, não
-        um estado mantido continuamente). Retorna None se indisponível
-        dentro do timeout (odom não publicando ainda) ou se nav_msgs não
-        está instalado — não é um erro, é "posição desconhecida agora".
+        """Lê o pose atual da base no frame map via TF (map → body) — o
+        mesmo frame em que navigate_to_pose envia alvos ao Nav2 e em que o
+        geofence é definido. Retorna None se a transform ainda não estiver
+        disponível (localização não publicando) — não é um erro, é
+        "posição desconhecida agora".
+
+        Não usar /odometry aqui: o driver do Spot publica esse tópico no
+        frame 'vision' (odometria visual do robô), com origem própria e
+        deriva — um lugar salvo a partir dele e depois enviado ao Nav2 com
+        frame_id='map' leva o robô a outro ponto.
 
         Usado tanto por spot_location(save_current_as) (via
         SpotLocationTool, que delega aqui em vez de acessar self._node
@@ -719,34 +859,18 @@ class SpotService:
         movimentos relativos (_check_linear_move_geofence).
         """
         self._ensure_ready()
+        from rclpy.time import Time
+        from tf2_ros import ConnectivityException, ExtrapolationException, LookupException
+
         try:
-            from nav_msgs.msg import Odometry
-        except ImportError:
+            transform = self._tf_buffer.lookup_transform(_MAP_FRAME, _BASE_FRAME, Time())
+        except (LookupException, ConnectivityException, ExtrapolationException):
             return None
 
-        result: dict | None = None
-        done = asyncio.Event()
-
-        def _odom_cb(msg: Any) -> None:
-            nonlocal result
-            import math
-            p = msg.pose.pose.position
-            q = msg.pose.pose.orientation
-            yaw = math.degrees(
-                math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y**2 + q.z**2))
-            )
-            result = {"x": round(p.x, 3), "y": round(p.y, 3), "yaw_deg": round(yaw, 1)}
-            done.set()
-
-        sub = self._node.create_subscription(Odometry, "/odometry", _odom_cb, 1)
-        try:
-            await asyncio.wait_for(done.wait(), timeout=3.0)
-        except asyncio.TimeoutError:
-            pass
-        finally:
-            self._node.destroy_subscription(sub)
-
-        return result
+        t = transform.transform.translation
+        q = transform.transform.rotation
+        _, _, yaw_deg = quat_to_euler_deg(q.x, q.y, q.z, q.w)
+        return {"x": round(t.x, 3), "y": round(t.y, 3), "yaw_deg": round(yaw_deg, 1)}
 
     async def _await_future(self, future: Any, timeout_s: float) -> Any:
         """
@@ -826,6 +950,11 @@ class SpotService:
         """Move o braço para a pose de carry (ver ArmPoseController.move_to_carry)."""
         return await self._arm_pose.move_to_carry(timeout_s)
 
+    def gripper_state(self) -> dict:
+        """Leitura atual da abertura do gripper (arm_f1x, ver GripperStateMonitor):
+        {gripper_position_rad, holding_object, gripper_state}."""
+        return self._gripper_state.holding_check()
+
     async def get_arm_pose(self) -> dict | None:
         """Lê a pose atual do end-effector via TF (ver ArmPoseController.get_pose)."""
         return await self._arm_pose.get_pose()
@@ -883,7 +1012,7 @@ class SpotService:
         """
         Confirma um grasp via co-movimento rígido dos marcadores OptiTrack
         do gripper e do objeto: mede a translação relativa gripper→objeto,
-        executa um carry (lift), mede de novo, e verifica se o drift ficou
+        sobe a garra 15 cm na vertical, mede de novo, e verifica se o drift ficou
         dentro da tolerância configurada.
 
         Requer optitrack_ready=True — o chamador (spot_arm) normalmente já
@@ -904,30 +1033,35 @@ class SpotService:
                 ),
             })
 
-        before = verifier.lookup_relative_translation()
+        # Frame do objeto pedido na última segmentação (object_frames do manifest)
+        object_frame = cfg.frame_for(self._last_segmented_object)
+        before = verifier.lookup_relative_translation(object_frame)
         if before is None:
             return json.dumps({
                 "status": "error",
                 "failure_category": FailureCategory.IMAGE_CAPTURE,
                 "error": (
-                    f"OptiTrack: transform {cfg.gripper_frame} -> {cfg.object_frame} "
+                    f"OptiTrack: transform {cfg.gripper_frame} -> {object_frame} "
                     "indisponível antes do lift."
                 ),
             })
 
-        lift_result = await self.move_arm_to_carry()
+        # Lift vertical, sem girar a garra (era move_arm_to_carry até 2026-10-13: a rotação da
+        # garra para a horizontal derrubava o objeto pego pela ponta dos dedos -- ver
+        # tools.py _POST_GRASP_LIFT_M, o mesmo lift na condição sem verificação).
+        lift_result = await self._arm_pose.move_cartesian(dz=_OPTITRACK_LIFT_M)
         if json.loads(lift_result).get("status") != "ok":
             return lift_result
 
         await asyncio.sleep(cfg.settle_time_s)
 
-        after = verifier.lookup_relative_translation()
+        after = verifier.lookup_relative_translation(object_frame)
         if after is None:
             return json.dumps({
                 "status": "error",
                 "failure_category": FailureCategory.IMAGE_CAPTURE,
                 "error": (
-                    f"OptiTrack: transform {cfg.gripper_frame} -> {cfg.object_frame} "
+                    f"OptiTrack: transform {cfg.gripper_frame} -> {object_frame} "
                     "perdido após o lift."
                 ),
             })
@@ -938,6 +1072,7 @@ class SpotService:
                 "status": "error",
                 "action": "verify_grasp_optitrack",
                 "failure_category": FailureCategory.GRASP,
+                "object_frame": object_frame,
                 "drift_m": drift_m,
                 "tolerance_m": cfg.position_tolerance_m,
                 "error": (
@@ -951,6 +1086,7 @@ class SpotService:
             "status": "ok",
             "action": "verify_grasp_optitrack",
             "co_motion": True,
+            "object_frame": object_frame,
             "drift_m": drift_m,
             "tolerance_m": cfg.position_tolerance_m,
         })

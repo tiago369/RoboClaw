@@ -64,7 +64,18 @@ def _bounded_service(**bounds_kwargs) -> SpotService:
     """SpotService com geofence configurado, ROS2 pulado via _ready=True."""
     svc = SpotService(safety_bounds=SafetyBounds(enabled=True, **bounds_kwargs))
     svc._ready = True
+    svc._localization.status = _localized  # sem /scan nem /map aqui — ver test_localization.py
+    svc._arm_pose.get_pose = _stowed  # sem TF aqui; braço recolhido, a base anda sem mexer nele
     return svc
+
+
+async def _stowed() -> dict:
+    return {"x": 0.554, "y": 0.0, "z": 0.261}
+
+
+async def _localized() -> dict:
+    return {"verdict": "ok", "adherence_pct": 85.0, "n_scans": 5, "pose": None,
+            "amcl_std": None, "reason": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -150,31 +161,6 @@ def test_project_adds_to_nonzero_current_position():
 def test_project_zero_displacement_is_identity():
     assert _close(project_local_displacement(3.0, -2.0, 45.0, vx=0.0, vy=0.0), (3.0, -2.0))
     print("✓ project_local_displacement: deslocamento zero -> posição inalterada")
-
-
-# ---------------------------------------------------------------------------
-# Testes: SpotService.get_current_pose() — sem ROS2 real
-# ---------------------------------------------------------------------------
-
-async def test_get_current_pose_none_when_nav_msgs_unavailable():
-    """Sem nav_msgs instalado (este sandbox), get_current_pose() trata a
-    ImportError como 'posição desconhecida', não como exceção não tratada.
-
-    Com ROS2 real instalado, nav_msgs sempre está disponível, então esse
-    ramo específico não se aplica aqui -- self._node sendo None (mock, sem
-    _init_ros() real) causa uma exceção diferente, o que é esperado e não
-    uma falha de produção: em uso real, _ensure_ready() sempre garante
-    self._node antes de chegar aqui. O cenário real equivalente (pose
-    indisponível por falta de publisher em /odom, com nav_msgs de verdade)
-    é coberto por test_safety_guard_ros.py."""
-    svc = SpotService()
-    svc._ready = True
-    try:
-        pose = await svc.get_current_pose()
-        assert pose is None
-    except AttributeError:
-        pass  # nav_msgs disponível (ROS2 real); self._node=None é só o mock deste teste
-    print("✓ get_current_pose: posição indisponível tratada sem crash não previsto")
 
 
 # ---------------------------------------------------------------------------
@@ -321,6 +307,7 @@ async def test_go_to_location_inherits_geofence():
     """SpotLocationTool não sabe nada sobre geofence — a proteção vem de
     navigate_to_pose() no SpotService compartilhado."""
     svc = _bounded_service(min_x=-5.0, max_x=5.0, min_y=-5.0, max_y=5.0)
+    svc.get_current_pose = _fake_pose(0.0, 0.0)  # timeout do Nav2 escala com a distância
     tmp = tempfile.mkdtemp()
     lm = LocationMemory(pathlib.Path(tmp) / "locs.json")
     lm.save("fora do mapa", x=1000.0, y=1000.0)
@@ -333,6 +320,7 @@ async def test_go_to_location_inherits_geofence():
 
 async def test_go_to_location_inside_geofence_still_attempts_navigation():
     svc = _bounded_service(min_x=-5.0, max_x=5.0, min_y=-5.0, max_y=5.0)
+    svc.get_current_pose = _fake_pose(0.0, 0.0)  # timeout do Nav2 escala com a distância
     tmp = tempfile.mkdtemp()
     lm = LocationMemory(pathlib.Path(tmp) / "locs.json")
     lm.save("mesa", x=1.0, y=1.0)
@@ -354,6 +342,7 @@ async def test_spot_skill_composition_inherits_geofence():
     das duas mitigações (gap 1: spot_skill, gap 8: geofence) precisou saber
     da outra para essa composição valer."""
     svc = _bounded_service(min_x=-5.0, max_x=5.0, min_y=-5.0, max_y=5.0)
+    svc.get_current_pose = _fake_pose(0.0, 0.0)  # timeout do Nav2 escala com a distância
     base = SpotBaseTool(svc)
     tool_registry = {"spot_base": base, "spot_arm": SpotArmTool(svc)}
     skill_tool = SpotSkillTool(
@@ -396,7 +385,6 @@ async def main():
         test_project_zero_displacement_is_identity,
     ]
     async_tests = [
-        test_get_current_pose_none_when_nav_msgs_unavailable,
         test_move_forward_disabled_geofence_never_queries_pose,
         test_move_forward_inside_geofence_passes_guard,
         test_move_forward_outside_geofence_blocked,

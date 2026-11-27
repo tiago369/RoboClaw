@@ -30,7 +30,23 @@ class SpotServiceClient:
         self._optitrack_ready: bool | None = None
         self._optitrack_max_retries: int | None = None
 
-    def _rpc(self, method: str, timeout: float = 125.0, **kwargs: Any) -> Any:
+        # Gates de verificação da tarefa em curso — puramente locais ao
+        # processo do agente (gateway/cli), não estado do robô: tools.py e
+        # agent/loop.py leem/escrevem estes atributos diretamente (não via
+        # _rpc), então não há necessidade de sincronizar com o SpotService
+        # remoto no ros-bridge. Precisam existir aqui com o mesmo default de
+        # SpotService.__init__ (service.py) — sem isso, ler o atributo antes
+        # da primeira escrita (ex: um turno que nunca chama execute_grasp ou
+        # go_to_location contra um lugar stale) estoura AttributeError, já
+        # que SpotServiceClient nunca os declarava.
+        self.pending_scene_verification: str | None = None
+        self.pending_grasp_verification: str | None = None
+        self.object_not_found: str | None = None
+        self.failed_grasp: str | None = None
+
+    # `method` é só posicional (/) para que um argumento RPC também chamado
+    # `method` (ex.: relocalize(method="auto")) vá para **kwargs sem colidir.
+    def _rpc(self, method: str, /, timeout: float = 125.0, **kwargs: Any) -> Any:
         conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
         try:
             body = json.dumps({"method": method, "args": kwargs})
@@ -46,7 +62,7 @@ class SpotServiceClient:
             )
         return payload["result"]
 
-    async def _async_rpc(self, method: str, timeout: float = 125.0, **kwargs: Any) -> Any:
+    async def _async_rpc(self, method: str, /, timeout: float = 125.0, **kwargs: Any) -> Any:
         import asyncio
         return await asyncio.to_thread(self._rpc, method, timeout, **kwargs)
 
@@ -72,43 +88,77 @@ class SpotServiceClient:
     async def navigate_to_pose(self, x: float, y: float, yaw_deg: float = 0.0,
                                 frame_id: str = "map", timeout_s: float = 60.0) -> str:
         return await self._async_rpc(
-            "navigate_to_pose", timeout=timeout_s + 5,
+            "navigate_to_pose", timeout=timeout_s + 15,  # + aceite (5s) + cancel (5s) no servidor
             x=x, y=y, yaw_deg=yaw_deg, frame_id=frame_id, timeout_s=timeout_s,
         )
 
     async def get_current_pose(self) -> dict | None:
         return await self._async_rpc("get_current_pose")
 
+    async def localization_status(self) -> dict:
+        return await self._async_rpc("localization_status", timeout=30.0)
+
+    async def relocalize(self, method: str = "auto", x: float | None = None,
+                         y: float | None = None, yaw_deg: float | None = None) -> dict:
+        # auto = local (~35s) + global (~18s de giro + etapa fina ~10s) + medições
+        return await self._async_rpc(
+            "relocalize", timeout=180.0, method=method, x=x, y=y, yaw_deg=yaw_deg,
+        )
+
     # ------------------------------------------------------------------
     # Pipeline de grasp
     # ------------------------------------------------------------------
 
-    async def segment_object(self, object_name: str, timeout_s: float = 10.0) -> str:
+    async def segment_object(self, object_name: str, timeout_s: float = 90.0) -> str:
+        # O servidor repete o Gemini por até 90 s (service._SEGMENTATION_BUDGET_S), e a
+        # última chamada pode começar no limite e levar timeout_s.
         return await self._async_rpc(
-            "segment_object", timeout=timeout_s + 5, object_name=object_name, timeout_s=timeout_s)
+            "segment_object", timeout=90 + timeout_s + 5, object_name=object_name, timeout_s=timeout_s)
 
-    async def generate_grasps(self, timeout_s: float = 15.0) -> str:
+    async def generate_grasps(self, timeout_s: float = 300.0) -> str:
         return await self._async_rpc("generate_grasps", timeout=timeout_s + 5, timeout_s=timeout_s)
 
-    async def plan_trajectory(self, timeout_s: float = 20.0) -> str:
+    async def plan_trajectory(self, timeout_s: float = 90.0) -> str:
         return await self._async_rpc("plan_trajectory", timeout=timeout_s + 5, timeout_s=timeout_s)
 
-    async def execute_grasp(self, close_gripper: bool = True, timeout_s: float = 35.0) -> str:
+    async def execute_grasp(self, close_gripper: bool = True, timeout_s: float = 45.0) -> str:
         return await self._async_rpc(
             "execute_grasp", timeout=timeout_s + 5,
             close_gripper=close_gripper, timeout_s=timeout_s,
         )
 
+    def capture_place_target(self, target_name: str) -> str:
+        return self._rpc("capture_place_target", target_name=target_name)
+
+    def check_stack(self, object_name: str) -> str:
+        return self._rpc("check_stack", object_name=object_name)
+
+    def capture_held_object(self) -> str:
+        return self._rpc("capture_held_object")
+
+    async def plan_place(self, clearance_m: float = 0.03, timeout_s: float = 90.0) -> str:
+        return await self._async_rpc(
+            "plan_place", timeout=timeout_s + 5, clearance_m=clearance_m, timeout_s=timeout_s)
+
+    async def place_on_surface(self, surface: str = "table", clearance_m: float = 0.03,
+                               timeout_s: float = 35.0) -> str:
+        # home + descent + open + retreat + home: up to ~4 arm moves of timeout_s each
+        return await self._async_rpc("place_on_surface", timeout=4 * timeout_s + 10,
+                                     surface=surface, clearance_m=clearance_m, timeout_s=timeout_s)
+
     async def move_to_home(self, timeout_s: float = 35.0) -> str:
         return await self._async_rpc("move_to_home", timeout=timeout_s + 5, timeout_s=timeout_s)
 
-    async def move_arm_to_observe(self, timeout_s: float = 35.0) -> str:
+    async def move_arm_to_observe(self, surface: str = "table", timeout_s: float = 35.0) -> str:
         return await self._async_rpc(
-            "move_arm_to_observe", timeout=timeout_s + 5, timeout_s=timeout_s)
+            "move_arm_to_observe", timeout=timeout_s + 5, surface=surface, timeout_s=timeout_s)
 
     async def move_arm_to_carry(self, timeout_s: float = 35.0) -> str:
         return await self._async_rpc(
             "move_arm_to_carry", timeout=timeout_s + 5, timeout_s=timeout_s)
+
+    async def gripper_state(self) -> dict:
+        return await self._async_rpc("gripper_state", timeout=10.0)
 
     async def get_arm_pose(self) -> dict | None:
         return await self._async_rpc("get_arm_pose", timeout=10.0)
@@ -143,7 +193,8 @@ class SpotServiceClient:
         return await self._async_rpc("close_gripper", timeout=timeout_s + 5, timeout_s=timeout_s)
 
     async def verify_grasp_optitrack(self) -> str:
-        return await self._async_rpc("verify_grasp_optitrack", timeout=30.0)
+        # carry (35s) + 2 lookups de TF (2s cada) + settle (1s), com folga
+        return await self._async_rpc("verify_grasp_optitrack", timeout=50.0)
 
     # ------------------------------------------------------------------
     # Câmera / percepção — síncronos em SpotService, síncronos aqui também

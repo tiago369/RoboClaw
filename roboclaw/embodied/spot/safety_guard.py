@@ -21,7 +21,7 @@ Cobertura: originalmente só navigate_to_pose (alvo absoluto) era checado —
 os movimentos relativos da base (move_forward/backward/left/right) não
 tinham nenhuma noção de posição absoluta para checar contra o geofence.
 `project_local_displacement` fecha essa lacuna: dado o pose atual do robô
-(lido via odom, ver SpotService.get_current_pose) e um deslocamento no
+(lido via TF map → body, ver SpotService.get_current_pose) e um deslocamento no
 referencial do robô (vx=frente/trás, vy=esquerda/direita), projeta a
 posição final no frame map, para SpotService._move_linear checar antes de
 publicar qualquer comando de velocidade.

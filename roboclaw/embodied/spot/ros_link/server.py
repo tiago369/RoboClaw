@@ -33,7 +33,11 @@ import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from roboclaw.embodied.spot.ros_link.manifest import load_optitrack_config, load_safety_bounds
+from roboclaw.embodied.spot.ros_link.manifest import (
+    load_adherence_ok,
+    load_optitrack_config,
+    load_safety_bounds,
+)
 from roboclaw.embodied.spot.service import SpotService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [ros_link.server] %(message)s")
@@ -45,12 +49,13 @@ logger = logging.getLogger(__name__)
 # a method name.
 ALLOWED_METHODS = frozenset({
     "move_forward", "move_backward", "move_left", "move_right", "rotate",
-    "navigate_to_pose",
+    "navigate_to_pose", "localization_status", "relocalize",
     "segment_object", "generate_grasps", "plan_trajectory", "execute_grasp",
     "move_to_home", "move_arm_to_observe", "move_arm_to_carry",
-    "open_gripper", "close_gripper",
+    "open_gripper", "close_gripper", "gripper_state",
     "get_arm_pose", "arm_go_to_pose", "arm_move_cartesian", "arm_rotate_ee",
     "verify_grasp_optitrack",
+    "capture_place_target", "capture_held_object", "plan_place", "check_stack", "place_on_surface",
     "get_current_pose", "get_camera_jpeg_b64", "camera_status",
     "optitrack_ready", "optitrack_max_retries",
 })
@@ -71,8 +76,11 @@ class _RosLoopThread:
     def call(self, service: SpotService, method: str, kwargs: dict):
         attr = getattr(service, method)
         if inspect.iscoroutinefunction(attr):
+            # Sem limite fixo aqui: cada método tem seus próprios timeouts
+            # (a navegação escala com a distância e pode passar de 120s), e o
+            # cliente HTTP limita a espera do lado de quem chamou.
             future = asyncio.run_coroutine_threadsafe(attr(**kwargs), self.loop)
-            return future.result(timeout=120)
+            return future.result()
         if callable(attr):
             return attr(**kwargs)
         return attr  # property value (optitrack_ready, optitrack_max_retries)
@@ -117,6 +125,7 @@ def main() -> None:
     service = SpotService(
         optitrack_config=load_optitrack_config(),
         safety_bounds=load_safety_bounds(),
+        adherence_ok=load_adherence_ok(),
     )
     ros_loop = _RosLoopThread()
     port = int(os.environ.get("SPOT_ROS_LINK_PORT", "8765"))
