@@ -1,5 +1,6 @@
 """LiteLLM provider implementation for multi-provider support."""
 
+import asyncio
 import hashlib
 import os
 import secrets
@@ -18,6 +19,11 @@ from roboclaw.providers.registry import find_by_model, find_gateway
 _ALLOWED_MSG_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content"})
 _ANTHROPIC_EXTRA_KEYS = frozenset({"thinking_blocks"})
 _ALNUM = string.ascii_letters + string.digits
+
+# Uma chamada sem limite pode travar o agente indefinidamente (trial 17: 8 min
+# parado). Após o timeout, tenta de novo uma vez antes de devolver o erro.
+_LLM_TIMEOUT_S = 120.0
+_LLM_MAX_ATTEMPTS = 2
 
 def _short_tool_id() -> str:
     """Generate a 9-char alphanumeric ID compatible with all providers (incl. Mistral)."""
@@ -278,7 +284,7 @@ class LiteLLMProvider(LLMProvider):
             kwargs["tool_choice"] = tool_choice or "auto"
 
         try:
-            response = await acompletion(**kwargs)
+            response = await self._acompletion_with_timeout(kwargs)
             return self._parse_response(response)
         except Exception as e:
             # Return error as content for graceful handling
@@ -286,6 +292,19 @@ class LiteLLMProvider(LLMProvider):
                 content=f"Error calling LLM: {str(e)}",
                 finish_reason="error",
             )
+
+    @staticmethod
+    async def _acompletion_with_timeout(kwargs: dict[str, Any]) -> Any:
+        for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
+            try:
+                return await asyncio.wait_for(acompletion(**kwargs), _LLM_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                if attempt == _LLM_MAX_ATTEMPTS:
+                    raise TimeoutError(
+                        f"LLM não respondeu em {_LLM_TIMEOUT_S:.0f}s "
+                        f"({_LLM_MAX_ATTEMPTS} tentativas)"
+                    )
+                logger.warning("LLM call timed out after {}s, retrying", _LLM_TIMEOUT_S)
 
     def _parse_response(self, response: Any) -> LLMResponse:
         """Parse LiteLLM response into our standard format."""
