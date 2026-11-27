@@ -40,6 +40,7 @@ COPY roboclaw/ roboclaw/
 COPY bridge/ bridge/
 RUN uv pip install --no-cache .
 
+ENV HF_HUB_DISABLE_XET=1
 RUN python3 -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
 ENV HF_HUB_OFFLINE=1
 
