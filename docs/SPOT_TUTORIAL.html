@@ -1,0 +1,820 @@
+<title>RoboClaw × Spot — Operator's Manual</title>
+<style>
+  :root {
+    --paper: #f5f3ee;
+    --paper-raised: #ffffff;
+    --ink: #1c1d1b;
+    --ink-soft: #55564f;
+    --line: rgba(28, 29, 27, 0.12);
+    --line-strong: rgba(28, 29, 27, 0.22);
+    --accent: #b5590f;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(181, 89, 15, 0.12);
+    --ok: #3f6b3a;
+    --warn: #9a6b00;
+    --code-bg: #ecebe3;
+    --shadow: 0 1px 2px rgba(28, 29, 27, 0.06), 0 8px 24px rgba(28, 29, 27, 0.05);
+    color-scheme: light;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #15161a;
+      --paper-raised: #1c1e23;
+      --ink: #ece9e2;
+      --ink-soft: #a3a49c;
+      --line: rgba(236, 233, 226, 0.12);
+      --line-strong: rgba(236, 233, 226, 0.22);
+      --accent: #e08a3e;
+      --accent-ink: #1a1200;
+      --accent-soft: rgba(224, 138, 62, 0.14);
+      --ok: #7fbf74;
+      --warn: #e0b23e;
+      --code-bg: #101216;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.35);
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --paper: #15161a;
+    --paper-raised: #1c1e23;
+    --ink: #ece9e2;
+    --ink-soft: #a3a49c;
+    --line: rgba(236, 233, 226, 0.12);
+    --line-strong: rgba(236, 233, 226, 0.22);
+    --accent: #e08a3e;
+    --accent-ink: #1a1200;
+    --accent-soft: rgba(224, 138, 62, 0.14);
+    --ok: #7fbf74;
+    --warn: #e0b23e;
+    --code-bg: #101216;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.35);
+    color-scheme: dark;
+  }
+  :root[data-theme="light"] {
+    --paper: #f5f3ee;
+    --paper-raised: #ffffff;
+    --ink: #1c1d1b;
+    --ink-soft: #55564f;
+    --line: rgba(28, 29, 27, 0.12);
+    --line-strong: rgba(28, 29, 27, 0.22);
+    --accent: #b5590f;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(181, 89, 15, 0.12);
+    --ok: #3f6b3a;
+    --warn: #9a6b00;
+    --code-bg: #ecebe3;
+    --shadow: 0 1px 2px rgba(28, 29, 27, 0.06), 0 8px 24px rgba(28, 29, 27, 0.05);
+    color-scheme: light;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: ui-sans-serif, "Segoe UI", Helvetica, Arial, sans-serif;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code, pre, kbd, .mono {
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  a { color: var(--accent); }
+
+  .shell {
+    display: grid;
+    grid-template-columns: 240px minmax(0, 1fr);
+    max-width: 1180px;
+    margin: 0 auto;
+  }
+
+  /* ---- Sidebar ---- */
+  nav.toc {
+    position: sticky;
+    top: 0;
+    align-self: start;
+    height: 100vh;
+    overflow-y: auto;
+    padding: 2.25rem 1.25rem 2rem 1.5rem;
+    border-right: 1px solid var(--line);
+  }
+  .toc .brand {
+    font-weight: 800;
+    font-size: 1.05rem;
+    letter-spacing: -0.01em;
+    margin-bottom: 0.15rem;
+  }
+  .toc .brand .paw { color: var(--accent); }
+  .toc .tagline {
+    font-size: 0.78rem;
+    color: var(--ink-soft);
+    margin-bottom: 1.6rem;
+  }
+  .toc ol {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    counter-reset: sec;
+  }
+  .toc li { counter-increment: sec; }
+  .toc a {
+    display: block;
+    text-decoration: none;
+    color: var(--ink-soft);
+    font-size: 0.86rem;
+    padding: 0.32rem 0;
+    border-left: 2px solid transparent;
+    padding-left: 0.7rem;
+    margin-left: -0.75rem;
+    transition: color 0.15s ease, border-color 0.15s ease;
+  }
+  .toc a::before {
+    content: counter(sec, decimal-leading-zero) "  ";
+    color: var(--ink-soft);
+    opacity: 0.55;
+    font-family: ui-monospace, monospace;
+    font-size: 0.78rem;
+  }
+  .toc a:hover { color: var(--ink); border-left-color: var(--accent); }
+
+  /* ---- Main ---- */
+  main { padding: 3rem 3rem 6rem; min-width: 0; }
+
+  .kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 0.3rem 0.6rem;
+    border-radius: 3px;
+  }
+
+  h1.title {
+    font-size: clamp(1.9rem, 3.2vw, 2.6rem);
+    line-height: 1.08;
+    letter-spacing: -0.015em;
+    margin: 0.9rem 0 0.5rem;
+    text-wrap: balance;
+  }
+
+  p.lede {
+    font-size: 1.05rem;
+    color: var(--ink-soft);
+    max-width: 62ch;
+    margin: 0 0 2.6rem;
+  }
+
+  section.chapter {
+    padding-top: 2.6rem;
+    margin-top: 2.6rem;
+    border-top: 1px solid var(--line);
+  }
+  section.chapter:first-of-type { border-top: none; }
+
+  .chapter h2 {
+    font-size: 1.5rem;
+    letter-spacing: -0.01em;
+    margin: 0 0 0.3rem;
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+  }
+  .chapter h2 .num {
+    font-family: ui-monospace, monospace;
+    color: var(--accent);
+    font-size: 1rem;
+    font-weight: 600;
+  }
+  .chapter .sub {
+    color: var(--ink-soft);
+    margin: 0 0 1.4rem;
+    max-width: 68ch;
+  }
+  .chapter h3 {
+    font-size: 1.02rem;
+    margin: 1.8rem 0 0.6rem;
+    letter-spacing: -0.005em;
+  }
+
+  /* ---- Callouts ---- */
+  .callout {
+    display: flex;
+    gap: 0.75rem;
+    background: var(--paper-raised);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--accent);
+    border-radius: 6px;
+    padding: 0.9rem 1.1rem;
+    margin: 1.1rem 0;
+    box-shadow: var(--shadow);
+    font-size: 0.92rem;
+  }
+  .callout b { color: var(--ink); }
+  .callout.warn { border-left-color: var(--warn); }
+  .callout .tag {
+    flex-shrink: 0;
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    padding-top: 0.15rem;
+  }
+  .callout.warn .tag { color: var(--warn); }
+
+  /* ---- Code ---- */
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.9rem 1.1rem;
+    overflow-x: auto;
+    font-size: 0.86rem;
+    margin: 0.9rem 0;
+  }
+  code.inline {
+    background: var(--code-bg);
+    padding: 0.12em 0.4em;
+    border-radius: 3px;
+    font-size: 0.88em;
+    border: 1px solid var(--line);
+  }
+  .prompt { color: var(--ink-soft); }
+  .prompt::before { content: "$ "; color: var(--accent); }
+
+  .say {
+    border-left: 3px solid var(--accent);
+    background: var(--accent-soft);
+    padding: 0.6rem 1rem;
+    border-radius: 0 6px 6px 0;
+    font-style: italic;
+    margin: 0.8rem 0 1.2rem;
+  }
+  .say::before { content: "“"; }
+  .say::after { content: "”"; }
+
+  /* ---- Tables ---- */
+  .tbl-wrap { overflow-x: auto; margin: 0.6rem 0 1.6rem; border: 1px solid var(--line); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.87rem; }
+  thead th {
+    text-align: left;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ink-soft);
+    background: var(--paper-raised);
+    padding: 0.6rem 0.9rem;
+    border-bottom: 1px solid var(--line-strong);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 0.55rem 0.9rem;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: var(--accent-soft); }
+  td.action code { white-space: nowrap; }
+  td.params { color: var(--ink-soft); font-family: ui-monospace, monospace; font-size: 0.82rem; }
+
+  .tool-head {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-top: 2.1rem;
+  }
+  .tool-name {
+    font-family: ui-monospace, monospace;
+    font-weight: 700;
+    font-size: 1.02rem;
+    background: var(--ink);
+    color: var(--paper);
+    padding: 0.15rem 0.55rem;
+    border-radius: 4px;
+  }
+  :root[data-theme="dark"] .tool-name,
+  @media (prefers-color-scheme: dark) { .tool-name { background: var(--accent); color: var(--accent-ink); } }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.4rem 0 1rem; }
+  .chip {
+    font-size: 0.74rem;
+    font-family: ui-monospace, monospace;
+    padding: 0.18rem 0.5rem;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
+    color: var(--ink-soft);
+  }
+
+  .failure-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 0.7rem;
+    margin: 1rem 0;
+  }
+  .failure-card {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.7rem 0.85rem;
+    background: var(--paper-raised);
+  }
+  .failure-card .fc-name {
+    font-family: ui-monospace, monospace;
+    font-size: 0.8rem;
+    color: var(--accent);
+    display: block;
+    margin-bottom: 0.25rem;
+  }
+  .failure-card p { margin: 0; font-size: 0.83rem; color: var(--ink-soft); }
+
+  footer.colophon {
+    margin-top: 3.5rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--line);
+    color: var(--ink-soft);
+    font-size: 0.8rem;
+  }
+
+  @media (max-width: 860px) {
+    .shell { grid-template-columns: 1fr; }
+    nav.toc { position: relative; height: auto; border-right: none; border-bottom: 1px solid var(--line); padding: 1.5rem; }
+    main { padding: 2rem 1.4rem 4rem; }
+  }
+</style>
+
+<div class="shell">
+  <nav class="toc">
+    <div class="brand"><span class="paw">🐾</span> RoboClaw × Spot</div>
+    <div class="tagline">Operator's manual — chat &amp; command reference</div>
+    <ol>
+      <li><a href="#prereqs">Before you start</a></li>
+      <li><a href="#optitrack-setup">— Setting up OptiTrack</a></li>
+      <li><a href="#launch">Launching a session</a></li>
+      <li><a href="#chat-commands">Chat commands</a></li>
+      <li><a href="#talking-to-spot">Talking to Spot</a></li>
+      <li><a href="#base">— spot_base</a></li>
+      <li><a href="#arm">— spot_arm</a></li>
+      <li><a href="#perception">— spot_perception</a></li>
+      <li><a href="#location">— spot_location</a></li>
+      <li><a href="#fetch">Worked example: fetch</a></li>
+      <li><a href="#recovery">When things go wrong</a></li>
+      <li><a href="#optitrack-verify">— OptiTrack co-motion check</a></li>
+      <li><a href="#optitrack-validate">— Validating your setup</a></li>
+      <li><a href="#tips">Field tips</a></li>
+    </ol>
+  </nav>
+
+  <main>
+    <span class="kicker">Reference · v2 manifest</span>
+    <h1 class="title">Running RoboClaw with a Spot</h1>
+    <p class="lede">
+      Spot isn't driven with CLI flags — you talk to the RoboClaw agent in plain
+      language, and it calls one of four tool groups (<code class="inline">spot_base</code>,
+      <code class="inline">spot_arm</code>, <code class="inline">spot_perception</code>,
+      <code class="inline">spot_location</code>) on your behalf. This page covers what has
+      to be running first, how to start a session, and every action the agent
+      can take on the robot.
+    </p>
+
+    <section class="chapter" id="prereqs">
+      <h2><span class="num">01</span> Before you start</h2>
+      <p class="sub">
+        RoboClaw itself follows the normal <a href="#" onclick="return false;">install →
+        onboard → configure provider</a> flow from the installation guide. Spot support
+        needs two more things running alongside it.
+      </p>
+
+      <h3>1 — ROS2 Jazzy + the Spot driver</h3>
+      <p>
+        <code class="inline">SpotService</code> connects to ROS2 lazily — it only spins up
+        a node the first time the agent calls a Spot tool, and if ROS2 isn't reachable the
+        tool just returns an error instead of crashing the agent. For real control you need
+        the Spot driver and the grasp pipeline publishing/serving:
+      </p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Kind</th><th>Name</th><th>Used for</th></tr></thead>
+          <tbody>
+            <tr><td class="params">topic</td><td><code class="inline">/cmd_vel</code></td><td>base movement</td></tr>
+            <tr><td class="params">topic</td><td><code class="inline">/arm_pose_commands</code></td><td>arm pose commands</td></tr>
+            <tr><td class="params">topic</td><td><code class="inline">/arm_command_status</code></td><td>arm move feedback</td></tr>
+            <tr><td class="params">topic</td><td><code class="inline">/odom</code></td><td>current base position (for <code class="inline">save_current_as</code>)</td></tr>
+            <tr><td class="params">action</td><td><code class="inline">/navigate_to_pose</code></td><td>Nav2 autonomous navigation</td></tr>
+            <tr><td class="params">topic</td><td><code class="inline">/camera/hand/image_raw</code>, <code class="inline">/depth/hand/image_raw</code>, <code class="inline">/camera/hand/camera_info</code></td><td>hand-camera RGB/depth/intrinsics</td></tr>
+            <tr><td class="params">service</td><td><code class="inline">/open_gripper</code>, <code class="inline">/close_gripper</code></td><td>gripper control (<code class="inline">std_srvs/Trigger</code>)</td></tr>
+            <tr><td class="params">service</td><td><code class="inline">tree_d_segment_service</code></td><td>Gemini + depth → segmented point cloud</td></tr>
+            <tr><td class="params">service</td><td><code class="inline">contact_graspnet_service</code></td><td>Contact GraspNet → candidate grasp poses</td></tr>
+            <tr><td class="params">service</td><td><code class="inline">cu_robo_service</code></td><td>cuRobo → planned target pose</td></tr>
+            <tr><td class="params">service</td><td><code class="inline">grasping_service</code></td><td>executes the planned grasp on hardware</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout warn">
+        <span class="tag">Note</span>
+        <div>The last four are the <code class="inline">grasp_pipeline_interfaces</code>
+        services — they're what <code class="inline">full_grasp_pipeline</code> chains
+        together. If they aren't up, base movement and navigation still work fine; only
+        the arm/grasp tools will error.</div>
+      </div>
+
+      <h3>2 — the robot manifest</h3>
+      <p>
+        <code class="inline">spot_manifest.json</code> at the repo root declares the
+        camera topics, dataset/policy storage roots, and the Spot-specific block
+        (namespace, joint names, and the EAP reset sequence — see
+        <a href="#recovery">§06</a>). You generally don't need to edit it unless your
+        driver renames topics or your arm has different joint names.
+      </p>
+
+      <h3 id="optitrack-setup">3 — OptiTrack (optional)</h3>
+      <p>
+        If you've rigged the gripper and the target object with OptiTrack markers,
+        RoboClaw can use them for ground-truth grasp verification instead of relying
+        only on the ROS2 service acknowledging the command — see
+        <a href="#optitrack-verify">§06</a> for what that buys you. Four steps to get
+        there: confirm the bridge is streaming, find your frame names, fill in the
+        manifest, sanity-check before trusting it live.
+      </p>
+
+      <p><strong>1. Confirm your mocap bridge is actually publishing.</strong>
+      Whatever ROS2 package streams OptiTrack data (mocap4r2, natnet_ros2,
+      vrpn_client_ros, …) needs to already be running, and it needs to publish
+      <em>continuously</em> — a real bridge streams at 30–240Hz, not once:</p>
+      <pre><span class="prompt">ros2 topic hz /tf</span></pre>
+      <p>should show a steady rate. If it doesn't, nothing downstream will work —
+      fix the bridge first.</p>
+      <div class="callout warn">
+        <span class="tag">Gotcha</span>
+        <div>If you're testing by hand with a single one-off
+        <code class="inline">tf2_ros.TransformBroadcaster.sendTransform()</code> call
+        instead of a real streaming bridge, tf2 will refuse a "latest" lookup against
+        it and raise <code class="inline">ExtrapolationException</code> — it needs at
+        least two samples to know it isn't extrapolating into the future. That's a
+        real tf2 mechanic, not a RoboClaw bug, and it disappears the moment something
+        is actually streaming continuously (every real OptiTrack bridge does this).</div>
+      </div>
+
+      <p><strong>2. Find the two frame names.</strong> They come from however the
+      rigid bodies were labeled in Motive/your bridge config, not from RoboClaw —
+      list what's currently on the tf tree and pick out your gripper and object:</p>
+      <pre><span class="prompt">ros2 run tf2_ros tf2_monitor</span>
+<span class="prompt">ros2 topic echo /tf --once</span></pre>
+
+      <p><strong>3. Fill in the manifest.</strong> Edit the <code class="inline">spot.optitrack</code>
+      block of <code class="inline">spot_manifest.json</code> so RoboClaw can look up
+      the two frames:</p>
+      <pre>"optitrack": {
+  "enabled": true,
+  "gripper_frame": "&lt;your gripper rigid-body frame_id&gt;",
+  "object_frame":  "&lt;your object rigid-body frame_id&gt;",
+  "position_tolerance_m": 0.03,
+  "max_pipeline_retries": 2
+}</pre>
+
+      <p><strong>4. Sanity-check before trusting it live.</strong> Watch the relative
+      transform directly: pick the object up by hand and confirm the numbers stay
+      stable, then set it down and move the gripper away and confirm they visibly
+      drift:</p>
+      <pre><span class="prompt">ros2 run tf2_ros tf2_echo &lt;gripper_frame&gt; &lt;object_frame&gt;</span></pre>
+      <p>If that behaves the way you'd expect, <code class="inline">full_grasp_pipeline</code>'s
+      automatic check will too. <a href="#optitrack-validate">§06 — Validating your
+      setup</a> covers two scripts that exercise the exact same code path without
+      touching the robot at all.</p>
+
+      <div class="callout">
+        <span class="tag">Note</span>
+        <div>Leave <code class="inline">gripper_frame</code> / <code class="inline">object_frame</code>
+        blank (or <code class="inline">enabled: false</code>) and this feature is
+        skipped silently — everything behaves exactly as before.</div>
+      </div>
+    </section>
+
+    <section class="chapter" id="launch">
+      <h2><span class="num">02</span> Launching a session</h2>
+      <p class="sub">Any of these start the same <code class="inline">AgentLoop</code>; Spot tools register automatically whenever <code class="inline">SpotService()</code> can reach ROS2.</p>
+
+      <pre><span class="prompt">uv run roboclaw agent</span></pre>
+      <p>Interactive chat in your terminal. Add <code class="inline">-m "..."</code> for a single one-shot message instead of a REPL, or <code class="inline">-s &lt;id&gt;</code> to resume a prior session.</p>
+
+      <pre><span class="prompt">uv run roboclaw gateway</span></pre>
+      <p>Same agent, but listening on your configured chat channels (Telegram, Slack, Discord, WhatsApp, …) instead of the terminal — useful if you want to text Spot commands from your phone.</p>
+
+      <pre><span class="prompt">uv run roboclaw web start</span></pre>
+      <p>FastAPI dashboard with a chat panel plus the embodied control surfaces (hardware, calibration, recordings) — handy for watching camera feeds while you talk to the agent from another window.</p>
+    </section>
+
+    <section class="chapter" id="chat-commands">
+      <h2><span class="num">03</span> Chat commands</h2>
+      <p class="sub">These are literal slash commands understood by the agent loop itself, independent of Spot — type them exactly as shown.</p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Command</th><th>Effect</th></tr></thead>
+          <tbody>
+            <tr><td class="action"><code class="inline">/new</code></td><td>Archives the current conversation to memory and starts a fresh session.</td></tr>
+            <tr><td class="action"><code class="inline">/stop</code></td><td>Cancels whatever the agent (and any subagents) is currently running for this session — the escape hatch mid-task.</td></tr>
+            <tr><td class="action"><code class="inline">/restart</code></td><td>Restarts the RoboClaw process in place.</td></tr>
+            <tr><td class="action"><code class="inline">/help</code></td><td>Lists these four commands back to you.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="chapter" id="talking-to-spot">
+      <h2><span class="num">04</span> Talking to Spot</h2>
+      <p class="sub">
+        There's no fixed vocabulary for Spot itself — you describe what you want in
+        natural language, and the model picks the right tool and action. The tables
+        below are the full menu of what it can reach for, organized by the four tool
+        groups it has access to.
+      </p>
+    </section>
+
+    <section class="chapter" id="base">
+      <div class="tool-head"><span class="tool-name">spot_base</span></div>
+      <p class="sub">Moves the mobile base — linear steps, in-place rotation, or autonomous navigation to a map pose.</p>
+      <div class="say">Move forward about a meter, then turn right ninety degrees.</div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Action</th><th>Parameters</th><th>What happens</th></tr></thead>
+          <tbody>
+            <tr><td class="action"><code class="inline">move_forward</code></td><td class="params">distance_m = 1.0</td><td>Steps forward.</td></tr>
+            <tr><td class="action"><code class="inline">move_backward</code></td><td class="params">distance_m = 1.0</td><td>Steps backward.</td></tr>
+            <tr><td class="action"><code class="inline">move_left</code></td><td class="params">distance_m = 1.0</td><td>Strafes left.</td></tr>
+            <tr><td class="action"><code class="inline">move_right</code></td><td class="params">distance_m = 1.0</td><td>Strafes right.</td></tr>
+            <tr><td class="action"><code class="inline">rotate_left</code></td><td class="params">angle_deg = 90.0</td><td>Rotates in place.</td></tr>
+            <tr><td class="action"><code class="inline">rotate_right</code></td><td class="params">angle_deg = 90.0</td><td>Rotates in place, opposite direction.</td></tr>
+            <tr><td class="action"><code class="inline">navigate_to_pose</code></td><td class="params">x, y (required), yaw_deg = 0.0, frame_id = "map"</td><td>Autonomous Nav2 navigation to a map coordinate — use for any longer trip between rooms.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="chapter" id="arm">
+      <div class="tool-head"><span class="tool-name">spot_arm</span></div>
+      <p class="sub">Arm control and the four-phase grasp pipeline (segment → generate grasps → plan → execute).</p>
+      <div class="say">Pick up the red mug on the counter.</div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Action</th><th>Parameters</th><th>What happens</th></tr></thead>
+          <tbody>
+            <tr><td class="action"><code class="inline">segment_object</code></td><td class="params">object_name (required)</td><td>Phase 1 — Gemini + depth locate the object as a point cloud.</td></tr>
+            <tr><td class="action"><code class="inline">generate_grasps</code></td><td class="params">—</td><td>Phase 2 — Contact GraspNet proposes candidate grasp poses.</td></tr>
+            <tr><td class="action"><code class="inline">plan_trajectory</code></td><td class="params">—</td><td>Phase 3 — cuRobo plans a reachable arm trajectory to a chosen pose.</td></tr>
+            <tr><td class="action"><code class="inline">execute_grasp</code></td><td class="params">close_gripper = true</td><td>Phase 4 — moves the arm and closes (or opens, to release) the gripper.</td></tr>
+            <tr><td class="action"><code class="inline">full_grasp_pipeline</code></td><td class="params">object_name (required)</td><td>Runs phases 1–4 back to back in one call — the one you'll use most.</td></tr>
+            <tr><td class="action"><code class="inline">move_to_home</code></td><td class="params">—</td><td>Returns the arm to its safe home pose and opens the gripper.</td></tr>
+            <tr><td class="action"><code class="inline">move_to_observe</code></td><td class="params">—</td><td>Poses the arm/camera for a good pre-segmentation view.</td></tr>
+            <tr><td class="action"><code class="inline">move_to_carry</code></td><td class="params">—</td><td>Poses the arm for safely carrying an object while the base navigates.</td></tr>
+            <tr><td class="action"><code class="inline">open_gripper</code></td><td class="params">—</td><td>Opens the gripper directly.</td></tr>
+            <tr><td class="action"><code class="inline">close_gripper</code></td><td class="params">—</td><td>Closes the gripper directly.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout">
+        <span class="tag">Behavior</span>
+        <div>A tool call reporting <code class="inline">ok</code> is not proof the object
+        is actually secure — the agent is instructed to follow up a grasp/place with
+        <code class="inline">spot_perception(verify_scene)</code> before telling you it
+        succeeded.</div>
+      </div>
+      <div class="callout">
+        <span class="tag">Behavior</span>
+        <div>If OptiTrack is configured (<a href="#prereqs">§01.3</a>),
+        <code class="inline">full_grasp_pipeline</code> automatically confirms the grasp
+        by marker co-motion and restarts the whole pipeline from
+        <code class="inline">segment_object</code> on failure — see
+        <a href="#optitrack-verify">§06 — OptiTrack co-motion check</a>. No separate
+        action to call; it's built into <code class="inline">full_grasp_pipeline</code>
+        itself.</div>
+      </div>
+    </section>
+
+    <section class="chapter" id="perception">
+      <div class="tool-head"><span class="tool-name">spot_perception</span></div>
+      <p class="sub">Camera health check and visual task verification.</p>
+      <div class="say">Are the cameras ready? Also, did it actually pick that up?</div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Action</th><th>Parameters</th><th>What happens</th></tr></thead>
+          <tbody>
+            <tr><td class="action"><code class="inline">camera_status</code></td><td class="params">—</td><td>Checks that RGB, depth, and camera-info streams are all publishing. Run this before any grasp attempt.</td></tr>
+            <tr><td class="action"><code class="inline">verify_scene</code></td><td class="params">—</td><td>Captures the current hand-camera frame and hands it to the model to visually judge whether the task actually succeeded — not just whether each tool call said "ok".</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="chapter" id="location">
+      <div class="tool-head"><span class="tool-name">spot_location</span></div>
+      <p class="sub">Named places, so you can say "the kitchen table" instead of coordinates. Persisted to <code class="inline">~/.roboclaw/locations.json</code>, so they survive restarts.</p>
+      <div class="say">Save this spot as "kitchen table". Later: go back to the kitchen table.</div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Action</th><th>Parameters</th><th>What happens</th></tr></thead>
+          <tbody>
+            <tr><td class="action"><code class="inline">save_location</code></td><td class="params">name, x, y (required), yaw_deg = 0.0, description</td><td>Registers an explicit coordinate under a name.</td></tr>
+            <tr><td class="action"><code class="inline">save_current_as</code></td><td class="params">name (required), description</td><td>Reads the robot's live position from <code class="inline">/odom</code> and saves it under a name — no coordinates needed.</td></tr>
+            <tr><td class="action"><code class="inline">go_to_location</code></td><td class="params">name (required)</td><td>Navigates to a previously saved place.</td></tr>
+            <tr><td class="action"><code class="inline">list_locations</code></td><td class="params">—</td><td>Lists every place currently known.</td></tr>
+            <tr><td class="action"><code class="inline">delete_location</code></td><td class="params">name (required)</td><td>Forgets a saved place.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="chapter" id="fetch">
+      <h2><span class="num">05</span> Worked example: a fetch task</h2>
+      <p class="sub">
+        Asking for something like <em>"go get the hammer from the shelf"</em> triggers
+        the built-in <code class="inline">spot-fetch</code> skill, which sequences the
+        tools above for you:
+      </p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Step</th><th>Tool call</th><th>Why</th></tr></thead>
+          <tbody>
+            <tr><td>0</td><td class="action"><code class="inline">spot_perception(camera_status)</code></td><td>Abort early if the cameras aren't ready instead of failing mid-grasp.</td></tr>
+            <tr><td>1</td><td class="action"><code class="inline">spot_location(save_current_as, name="origem")</code></td><td>Remember where to return.</td></tr>
+            <tr><td>2</td><td class="action"><code class="inline">spot_location(go_to_location)</code></td><td>Navigate to the named place.</td></tr>
+            <tr><td>3</td><td class="action"><code class="inline">spot_arm(full_grasp_pipeline, object_name=...)</code></td><td>Segment → grasp → plan → execute in one call.</td></tr>
+            <tr><td>4</td><td class="action"><code class="inline">spot_perception(verify_scene)</code></td><td>Confirm visually the object is actually held.</td></tr>
+            <tr><td>5</td><td class="action"><code class="inline">spot_arm(move_to_carry)</code> → <code class="inline">spot_location(go_to_location, name="origem")</code></td><td>Carry pose, then navigate back.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="chapter" id="recovery">
+      <h2><span class="num">06</span> When things go wrong</h2>
+      <p class="sub">
+        Every Spot failure is classified into one of nine categories (mirrors the
+        taxonomy in <code class="inline">spot/failures.py</code>), so the agent — and its
+        episodic memory of past attempts — can reason about <em>why</em> something
+        failed instead of pattern-matching error strings.
+      </p>
+      <div class="failure-grid">
+        <div class="failure-card"><span class="fc-name">planning</span><p>cuRobo couldn't find or execute a trajectory.</p></div>
+        <div class="failure-card"><span class="fc-name">grasp</span><p>Closing the gripper on the target failed.</p></div>
+        <div class="failure-card"><span class="fc-name">place</span><p>Releasing/placing the held object failed.</p></div>
+        <div class="failure-card"><span class="fc-name">segmentation</span><p>Target object not found in the point cloud.</p></div>
+        <div class="failure-card"><span class="fc-name">image_capture</span><p>A camera topic has no data.</p></div>
+        <div class="failure-card"><span class="fc-name">grasp_processing</span><p>Contact GraspNet produced no viable grasp.</p></div>
+        <div class="failure-card"><span class="fc-name">timeout</span><p>A ROS2 node/service didn't respond in time.</p></div>
+        <div class="failure-card"><span class="fc-name">out_of_bounds</span><p>Requested pose outside the reachable workspace.</p></div>
+        <div class="failure-card"><span class="fc-name">task_incomplete</span><p>Every tool said "ok", but <code class="inline">verify_scene</code> found the objective wasn't actually met.</p></div>
+      </div>
+      <p>Two recovery mechanisms sit on top of this, and neither needs a command from you:</p>
+      <h3>Automatic one-shot retry</h3>
+      <p>If the agent's final answer reports a failed physical task, RoboClaw silently
+      gives it exactly one more full attempt — with the failure appended as context and
+      an instruction to return to a safe/home pose first — before you ever see the
+      failure. A second failure on that retry is reported as-is; it won't try a third time.</p>
+      <h3>EAP — Error Auto-recovery Procedure</h3>
+      <p>During dataset-recording sessions, the <code class="inline">reset_sequence</code>
+      in <code class="inline">spot_manifest.json</code> (arm to a safe pose, then step
+      back, by default) runs automatically between episodes instead of waiting for a
+      human to reset the scene, retrying up to <code class="inline">max_reset_retries</code>
+      times before escalating.</p>
+
+      <h3 id="optitrack-verify">OptiTrack co-motion check <span class="chip" style="margin-left:0.4rem;">optional, requires mocap rig</span></h3>
+      <p>
+        Tool calls reporting <code class="inline">ok</code> only mean the ROS2 service
+        accepted the command — they can't see whether the object actually left the table.
+        If you've set up <code class="inline">spot.optitrack</code>
+        (<a href="#prereqs">§01.3</a>), <code class="inline">full_grasp_pipeline</code> adds
+        a ground-truth check right after Phase 4:
+      </p>
+      <pre>1. read  gripper&#8594;object translation            (T0)
+2. move  arm to the carry pose (a real lift)
+3. read  gripper&#8594;object translation again         (T1)
+4. drift = |T1 - T0|
+
+   drift &le; position_tolerance_m  &rarr;  rigid co-motion &rarr;  grasp confirmed
+   drift &gt;  position_tolerance_m  &rarr;  object stayed behind &rarr; FailureCategory.GRASP</pre>
+      <p>
+        The idea: two rigid bodies that are actually attached keep an (almost) constant
+        relative transform even while one of them moves. If the object didn't move with
+        the gripper — never grasped, or slipped — the relative transform shifts by
+        roughly however far the gripper travelled during the carry motion.
+      </p>
+      <p>
+        On failure, the pipeline doesn't just retry the grasp in place — it opens the
+        gripper, returns to home, and restarts from <code class="inline">segment_object</code>
+        (the object may have shifted), up to
+        <code class="inline">max_pipeline_retries</code> times (default 2, so 3 attempts
+        total) before giving up and reporting the failure with the measured drift.
+      </p>
+      <div class="callout warn">
+        <span class="tag">Note</span>
+        <div>This runs entirely inside <code class="inline">full_grasp_pipeline</code> —
+        there's no separate action the agent has to remember to call, and with
+        <code class="inline">optitrack.enabled: false</code> (the default) it's skipped
+        with zero behavior change.</div>
+      </div>
+
+      <h3 id="optitrack-validate">Validating your setup</h3>
+      <p>
+        Two standalone scripts exercise this exact code path without needing the
+        physical robot armed and ready — worth running both once, and the second one
+        again against your real bridge before the first live grasp:
+      </p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Script</th><th>What it checks</th><th>Requires</th></tr></thead>
+          <tbody>
+            <tr>
+              <td class="action"><code class="inline">test_optitrack.py</code></td>
+              <td>The real <code class="inline">verify_grasp_optitrack()</code> method
+              against a fake <code class="inline">/tf</code> buffer — co-motion success,
+              object left behind, occluded markers before/after the lift, a failed
+              carry move, misuse.</td>
+              <td>nothing — <code class="inline">rclpy</code>/<code class="inline">tf2_ros</code>
+              are stubbed</td>
+            </tr>
+            <tr>
+              <td class="action"><code class="inline">test_optitrack_ros.py</code></td>
+              <td>The same checks against an actual <code class="inline">rclpy</code> node
+              and a real <code class="inline">tf2_ros</code> buffer, fed by a simulated
+              50Hz mocap stream — catches real tf2 behavior (like the
+              <code class="inline">ExtrapolationException</code> gotcha in
+              <a href="#optitrack-setup">§01.3</a>) that the mocked version can't.</td>
+              <td>ROS2 sourced; skips cleanly (exit 0) if it isn't</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <pre><span class="prompt">python roboclaw/embodied/spot/test_optitrack.py</span>
+<span class="prompt">source /opt/ros/&lt;distro&gt;/setup.bash &amp;&amp; python roboclaw/embodied/spot/test_optitrack_ros.py</span></pre>
+      <p>
+        Both live in <code class="inline">roboclaw/embodied/spot/</code>. Neither is
+        part of <code class="inline">pytest tests/</code> (CI only runs that
+        directory) — they're manual scripts you run yourself, same as
+        <code class="inline">test_tools.py</code>.
+      </p>
+
+      <h3>Tuning the thresholds</h3>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Setting</th><th>Default</th><th>What it trades off</th></tr></thead>
+          <tbody>
+            <tr>
+              <td class="action"><code class="inline">position_tolerance_m</code></td>
+              <td class="params">0.03</td>
+              <td>How much gripper↔object drift still counts as "held." Tighter catches
+              slips sooner but risks false failures from marker jitter or a heavy object
+              flexing slightly in-hand; looser is more forgiving but slower to notice a
+              real slip.</td>
+            </tr>
+            <tr>
+              <td class="action"><code class="inline">settle_time_s</code></td>
+              <td class="params">1.0</td>
+              <td>Pause after the carry lift before the second reading, so residual arm
+              vibration isn't mistaken for object drift. Increase if your arm visibly
+              oscillates after a move.</td>
+            </tr>
+            <tr>
+              <td class="action"><code class="inline">lookup_timeout_s</code></td>
+              <td class="params">2.0</td>
+              <td>How long to wait for a fresh transform before giving up. Should
+              comfortably exceed one publish period of your mocap bridge — at 30Hz
+              that's 33ms, so 2s is generous headroom for a dropped frame or two.</td>
+            </tr>
+            <tr>
+              <td class="action"><code class="inline">max_pipeline_retries</code></td>
+              <td class="params">2</td>
+              <td>Full pipeline restarts (re-segmenting) after a failed verification, on
+              top of the first attempt — 3 total attempts by default. Each retry costs a
+              full segment→grasp→plan→execute cycle, so raise this only if failures are
+              usually transient (a marker briefly occluded) rather than systematic (bad
+              grasp poses, a mis-calibrated gripper).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="chapter" id="tips">
+      <h2><span class="num">07</span> Field tips</h2>
+      <div class="chips">
+        <span class="chip">check cameras before segmenting</span>
+        <span class="chip">verify_scene after every grasp/place</span>
+        <span class="chip">name places you revisit often</span>
+        <span class="chip">/stop cancels mid-task, safely</span>
+        <span class="chip">arm tools need the grasp_pipeline services; base tools don't</span>
+        <span class="chip">OptiTrack check only runs if gripper_frame/object_frame are set</span>
+      </div>
+    </section>
+
+    <footer class="colophon">
+      RoboClaw operator reference — tool surface as of the current <code class="inline">spot/tools.py</code>, <code class="inline">spot/optitrack.py</code>, and <code class="inline">spot_manifest.json</code>. Regenerate this page if the tool actions change.
+    </footer>
+  </main>
+</div>
