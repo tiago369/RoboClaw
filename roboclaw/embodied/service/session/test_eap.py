@@ -85,8 +85,8 @@ class MockMemory:
     def __init__(self):
         self.stored: list[dict] = []
 
-    def store(self, subtask, outcome, env_state):
-        self.stored.append({"subtask": subtask, "outcome": outcome, "env": env_state})
+    def store(self, subtask, outcome, env_state, kind="task"):
+        self.stored.append({"subtask": subtask, "outcome": outcome, "env": env_state, "kind": kind})
 
 
 class MockSpotService:

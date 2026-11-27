@@ -147,7 +147,9 @@ class EAPController:
                 await self._task
             except asyncio.CancelledError:
                 pass
-        logger.info("EAPController stopped - stats: %s", self.stats())
+        stats = self.stats()
+        logger.info("EAPController stopped - stats: %s", stats)
+        self._store_session_stats(stats)
 
     # ---------------------------------------------------------------------------
     # Main loop
@@ -270,6 +272,25 @@ class EAPController:
                 if self.total_resets_attempted else 0.0
             ),
         }
+
+    def _store_session_stats(self, stats: dict) -> None:
+        """
+        Persists this session's aggregate reset stats so they're queryable
+        later (e.g. RoboClawMemory.get_recent(kind="eap_session")), instead
+        of only ever reaching a log line on stop(). Skipped when no reset
+        was attempted this session — nothing to report. Uses its own kind
+        ("eap_session"), distinct from the per-attempt "eap_reset" episodes
+        stored by _store_episode(), so this summary doesn't skew any future
+        success-rate computation over individual reset attempts.
+        """
+        if self._mem is None or stats["total_resets_attempted"] == 0:
+            return
+        outcome = "success" if stats["total_resets_escalated"] == 0 else "failed"
+        try:
+            self._mem.store(subtask="eap_session_stats", outcome=outcome,
+                             env_state=stats, kind="eap_session")
+        except Exception as exc:
+            logger.warning("EAP: failed to store session stats in memory: %s", exc)
 
 # ---------------------------------------------------------------------------
 # SpotResetExecutor
