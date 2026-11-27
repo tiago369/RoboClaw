@@ -59,13 +59,14 @@ class EpisodeStore:
                 episode_id INTEGER PRIMARY KEY REFERENCES episodes(id), vector BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS idx_task_id ON episodes(task_id);
             CREATE INDEX IF NOT EXISTS idx_subtask  ON episodes(subtask);
-            CREATE INDEX IF NOT EXISTS idx_kind     ON episodes(kind);
         """); self._conn.commit()
         # Migrate DBs created before `kind` existed.
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(episodes)")}
         if "kind" not in cols:
             self._conn.execute("ALTER TABLE episodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'")
             self._conn.commit()
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_kind ON episodes(kind)")
+        self._conn.commit()
 
     def insert(self, subtask, outcome, env_state, task_id="", attempt=1, kind="task") -> int:
         cur = self._conn.execute(
