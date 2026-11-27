@@ -48,6 +48,16 @@ class AgentLoop:
 
     _TOOL_RESULT_MAX_CHARS = 16_000
     _TASK_FAILED_MARKER = "[TASK_STATUS: FAILED]"
+    # Uma chamada idêntica (mesma tool, mesmos argumentos) que já falhou este
+    # número de vezes no turno não é executada de novo: o agente repetiu
+    # move_to_observe 40x e relocalize em loop no S3 (2026-10-01) apesar da
+    # regra "retry once" do prompt.
+    _MAX_IDENTICAL_FAILURES = 2
+    _FAILED_RESULT_PREFIXES = ("Erro", "Error", "Localização degradada")
+    # Pedido de manipulação (ver _manipulation_left_undone).
+    _MANIPULATION_REQUEST = re.compile(
+        r"\b(pick|grab|take|lift|stack|place|put|hold|release|pega|pegue|levante|"
+        r"empilh\w*|coloque|segure|solte)\b", re.IGNORECASE)
 
     def __init__(
         self,
@@ -145,18 +155,21 @@ class AgentLoop:
         self.tools.register(SpawnTool(manager=self.subagents))
         if self.cron_service:
             self.tools.register(CronTool(self.cron_service))
-        if not self.restrict_to_workspace:
+        if not self.restrict_to_workspace and self.spot_service is None:
             from roboclaw.embodied.toolkit.tools import create_embodied_tools
             for tool in create_embodied_tools(tty_handoff=self.tty_handoff):
                 tool.embodied_service = self.embodied_service
                 self.tools.register(tool)
 
         if getattr(self, "spot_service", None) is not None:
-            from roboclaw.embodied.embodiment.manifest.spot_loader import load_staleness_policy
+            from roboclaw.embodied.embodiment.manifest.spot_loader import (
+                load_nav_max_attempts, load_staleness_policy,
+            )
             from roboclaw.embodied.spot.tools import create_spot_tools
             for tool in create_spot_tools(
                 self.spot_service, self.episode_memory,
                 staleness_policy=load_staleness_policy(),
+                nav_max_attempts=load_nav_max_attempts(),
             ):
                 self.tools.register(tool)
 
@@ -171,11 +184,18 @@ class AgentLoop:
             spot_service: instância de SpotService (ou mock para testes)
         """
         self.spot_service = spot_service
-        from roboclaw.embodied.embodiment.manifest.spot_loader import load_staleness_policy
+        from roboclaw.embodied.toolkit.tools import _TOOL_GROUPS
+        for group_name in _TOOL_GROUPS:
+            self.tools.unregister(group_name)
+
+        from roboclaw.embodied.embodiment.manifest.spot_loader import (
+            load_nav_max_attempts, load_staleness_policy,
+        )
         from roboclaw.embodied.spot.tools import create_spot_tools
         for tool in create_spot_tools(
             spot_service, self.episode_memory,
             staleness_policy=load_staleness_policy(),
+            nav_max_attempts=load_nav_max_attempts(),
         ):
             self.tools.register(tool)
 
@@ -236,6 +256,15 @@ class AgentLoop:
         iteration = 0
         final_content = None
         tools_used: list[str] = []
+        verification_nudged = False
+        empty_nudged = False
+        undone_nudged = False
+        failed_calls: dict[str, int] = {}
+        if self.spot_service is not None:
+            # Gates por tarefa (ver SpotService.__init__): uma mensagem nova
+            # do usuário é uma tarefa nova.
+            self.spot_service.object_not_found = None
+            self.spot_service.failed_grasp = None
 
         while iteration < self.max_iterations:
             iteration += 1
@@ -269,9 +298,10 @@ class AgentLoop:
 
                 for tool_call in response.tool_calls:
                     tools_used.append(tool_call.name)
+                    self._flag_unverified_grasp_in_message(tool_call)
                     args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                     logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
-                    result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                    result = await self._execute_guarded(tool_call, args_str, failed_calls)
                     messages = self.context.add_tool_result(
                         messages, tool_call.id, tool_call.name, result
                     )
@@ -283,6 +313,76 @@ class AgentLoop:
                     logger.error("LLM returned error: {}", (clean or "")[:200])
                     final_content = clean or "Sorry, I encountered an error calling the AI model."
                     break
+                if not clean and not empty_nudged:
+                    # Resposta vazia sem tool call no meio de uma tarefa (trial 17:
+                    # após as fotos de comparação do go_to_location, o modelo parou
+                    # sem ir ao segundo destino). Um nudge em vez de encerrar.
+                    empty_nudged = True
+                    logger.warning("LLM returned empty response (finish_reason={}), nudging once",
+                                   response.finish_reason)
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Your last reply was empty. Continue the user's original "
+                            "request: if steps remain (e.g. another destination), call "
+                            "the next tool now; otherwise give your final answer."
+                        ),
+                    })
+                    continue
+                if not undone_nudged and not verification_nudged and self._manipulation_left_undone(
+                        initial_messages, tools_used, clean):
+                    # S3 trial 120 ("look at the table first, then pick up the red
+                    # cube"): describe_scene, then "Ready to grasp it." and the turn
+                    # ended without the grasp.
+                    undone_nudged = True
+                    logger.warning("Manipulation request answered without any spot_arm call, nudging once")
+                    messages = self.context.add_assistant_message(
+                        messages, clean, reasoning_content=response.reasoning_content,
+                        thinking_blocks=response.thinking_blocks,
+                    )
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "You have not called spot_arm in this task. If the request "
+                            "still has physical steps to do, call the tool for the next "
+                            "one now; if it cannot be done or needs clarification, give "
+                            "your final answer."
+                        ),
+                    })
+                    continue
+                pending_grasp = (
+                    self.spot_service.pending_grasp_verification
+                    if self.spot_service is not None else None
+                )
+                if pending_grasp and not verification_nudged:
+                    # A grasp/place succeeded on the hardware this turn but was
+                    # never visually checked — force one more turn instead of
+                    # trusting the model to remember to look on its own (see
+                    # SpotService.pending_grasp_verification).
+                    verification_nudged = True
+                    messages = self.context.add_assistant_message(
+                        messages, clean, reasoning_content=response.reasoning_content,
+                        thinking_blocks=response.thinking_blocks,
+                    )
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"Before responding: you executed a grasp/place action on "
+                            f"'{pending_grasp}' but never called "
+                            "spot_perception(action=verify_scene) to check the outcome. "
+                            "Call it now and base your final answer on what you actually "
+                            "see in the image — do not report success without looking."
+                        ),
+                    })
+                    continue
+
+                if pending_grasp:
+                    # Nudged once and the model still didn't verify — don't let
+                    # an unverified physical outcome reach the user unlabeled.
+                    clean = self._append_unverified_grasp_caveat(clean, pending_grasp)
+                    self.spot_service.pending_grasp_verification = None
+                clean = self._append_failed_grasp_caveat(clean)
+
                 messages = self.context.add_assistant_message(
                     messages, clean, reasoning_content=response.reasoning_content,
                     thinking_blocks=response.thinking_blocks,
@@ -296,6 +396,18 @@ class AgentLoop:
                 f"I reached the maximum number of tool call iterations ({self.max_iterations}) "
                 "without completing the task. You can try breaking the task into smaller steps."
             )
+            # Running out of iterations doesn't undo a grasp/place that already
+            # executed on the hardware — the physical outcome is still
+            # unverified and still needs to be flagged, same as the normal
+            # finalize path above.
+            pending_grasp = (
+                self.spot_service.pending_grasp_verification
+                if self.spot_service is not None else None
+            )
+            if pending_grasp:
+                final_content = self._append_unverified_grasp_caveat(final_content, pending_grasp)
+                self.spot_service.pending_grasp_verification = None
+            final_content = self._append_failed_grasp_caveat(final_content)
 
         return final_content, tools_used, messages
 
@@ -337,6 +449,93 @@ class AgentLoop:
         if not content:
             return content
         return content.replace(cls._TASK_FAILED_MARKER, "").rstrip()
+
+    def _manipulation_left_undone(self, initial_messages: list[dict], tools_used: list[str],
+                                  reply: str | None) -> bool:
+        """Final answer to a pick/place/stack request with no spot_arm call in the
+        turn that is neither a question (a clarification is a valid answer) nor a
+        reported failure."""
+        if self.spot_service is None or "spot_arm" in tools_used:
+            return False
+        if self.spot_service.pending_grasp_verification or self.spot_service.failed_grasp:
+            return False  # a physical action already ran (and has its own gate)
+        if not reply or reply.rstrip().endswith("?") or self._TASK_FAILED_MARKER in reply:
+            return False
+        request = next((m.get("content") for m in reversed(initial_messages)
+                        if m.get("role") == "user"), "")
+        if not isinstance(request, str):
+            request = " ".join(b.get("text", "") for b in request if isinstance(b, dict))
+        return bool(self._MANIPULATION_REQUEST.search(request))
+
+    async def _execute_guarded(self, tool_call, args_str: str, failed_calls: dict[str, int]) -> Any:
+        """Executa a tool call, exceto se a mesma chamada já falhou
+        _MAX_IDENTICAL_FAILURES vezes neste turno."""
+        key = f"{tool_call.name}:{json.dumps(tool_call.arguments, sort_keys=True, ensure_ascii=False)}"
+        failures = failed_calls.get(key, 0)
+        if failures >= self._MAX_IDENTICAL_FAILURES:
+            logger.warning("Blocked repeated failing call: {}({})", tool_call.name, args_str[:200])
+            return (
+                f"Erro: esta mesma chamada ({tool_call.name} {args_str[:150]}) já falhou "
+                f"{failures} vezes nesta tarefa e não foi executada de novo. Não a repita: "
+                "mude a abordagem ou informe o usuário da falha, com o erro que ela devolveu."
+            )
+        result = await self.tools.execute(tool_call.name, tool_call.arguments)
+        if self._is_failed_result(result):
+            failed_calls[key] = failures + 1
+        return result
+
+    @classmethod
+    def _is_failed_result(cls, result: Any) -> bool:
+        if not isinstance(result, str):
+            return False
+        first_line = result.lstrip().split("\n", 1)[0]
+        return first_line.startswith(cls._FAILED_RESULT_PREFIXES) or " falhou" in first_line
+
+    def _append_failed_grasp_caveat(self, content: str | None) -> str | None:
+        """Se o último close do turno não pegou nada e a resposta não marca a
+        tarefa como falha, avisa — no trial S3 91 execute_grasp falhou e o
+        agente respondeu que o gripper confirmou o objeto."""
+        failed = self.spot_service.failed_grasp if self.spot_service is not None else None
+        if not failed or self._TASK_FAILED_MARKER in (content or ""):
+            return content
+        self.spot_service.failed_grasp = None
+        return (content or "") + (
+            f"\n\n[Aviso automático: a última manipulação de '{failed}' NÃO foi concluída "
+            "(gripper sem o objeto, ou objeto que não ficou sobre o alvo). Trate a tarefa "
+            "como não concluída.]"
+        )
+
+    def _flag_unverified_grasp_in_message(self, tool_call) -> None:
+        """The 'message' tool sends to the user immediately on execute() — it
+        doesn't wait for the turn to finish, so a grasp/place completed
+        earlier in the same turn can get announced as done before the final-
+        response gate in `_run_agent_loop` ever runs (caught live during the
+        2026-09-07 replay test: the model sent "Trouxe o copo azul!" via
+        `message` right after an unverified full_grasp_pipeline). Mutate the
+        outgoing content in place so the caveat rides along with whatever
+        gets sent — same backstop as the final-response path, just earlier.
+        """
+        if tool_call.name != "message" or self.spot_service is None:
+            return
+        pending = self.spot_service.pending_grasp_verification
+        if not pending:
+            return
+        args = tool_call.arguments
+        if isinstance(args, dict) and isinstance(args.get("content"), str):
+            args["content"] = self._append_unverified_grasp_caveat(args["content"], pending)
+
+    @staticmethod
+    def _append_unverified_grasp_caveat(content: str | None, object_name: str) -> str:
+        """Mechanically flag a physical-outcome claim the model never looked
+        at — a code-level backstop for when the verification nudge (see
+        `_run_agent_loop`) is itself ignored, so the user is never silently
+        told a grasp/place succeeded on hardware-status alone."""
+        caveat = (
+            f"\n\n[Aviso automático: a ação sobre '{object_name}' foi executada "
+            "no hardware mas não foi confirmada visualmente (verify_scene não "
+            "foi chamado). Trate este resultado como não verificado.]"
+        )
+        return (content or "") + caveat
 
     async def run(self) -> None:
         """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
