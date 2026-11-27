@@ -22,7 +22,7 @@ gripper se moveu.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 Vector3 = tuple[float, float, float]
 
@@ -43,6 +43,10 @@ class OptiTrackConfig:
     enabled: bool = False
     gripper_frame: str = ""
     object_frame: str = ""
+    # Vários objetos rastreados (Cenário 5a, 2026-10-15: caixa branca e tubo azul):
+    # palavra do nome do objeto -> frame. O primeiro termo contido no nome pedido
+    # vence; sem casamento, cai em object_frame.
+    object_frames: dict[str, str] = field(default_factory=dict)
     base_frame: str = ""
     position_tolerance_m: float = 0.03
     lookup_timeout_s: float = 2.0
@@ -51,7 +55,15 @@ class OptiTrackConfig:
 
     @property
     def ready(self) -> bool:
-        return self.enabled and bool(self.gripper_frame) and bool(self.object_frame)
+        return self.enabled and bool(self.gripper_frame) and bool(self.object_frame or self.object_frames)
+
+    def frame_for(self, object_name: str | None) -> str:
+        """Frame OptiTrack do objeto pedido (object_frames por termo do nome, senão object_frame)."""
+        name = (object_name or "").lower()
+        for term, frame in self.object_frames.items():
+            if term.lower() in name:
+                return frame
+        return self.object_frame
 
 
 class GraspCoMotionVerifier:
@@ -68,8 +80,8 @@ class GraspCoMotionVerifier:
         self._tf = tf_buffer
         self._cfg = config
 
-    def lookup_relative_translation(self) -> Vector3 | None:
-        """Translação do object_frame no referencial do gripper_frame.
+    def lookup_relative_translation(self, object_frame: str | None = None) -> Vector3 | None:
+        """Translação do object_frame (ou do frame dado) no referencial do gripper_frame.
 
         Retorna None se o transform não estiver disponível (marcador
         ocluso, ponte do OptiTrack fora do ar, etc.) — não é uma exceção,
@@ -81,7 +93,7 @@ class GraspCoMotionVerifier:
 
         try:
             transform = self._tf.lookup_transform(
-                self._cfg.gripper_frame, self._cfg.object_frame, Time(),
+                self._cfg.gripper_frame, object_frame or self._cfg.object_frame, Time(),
                 timeout=Duration(seconds=self._cfg.lookup_timeout_s),
             )
         except (LookupException, ConnectivityException, ExtrapolationException):

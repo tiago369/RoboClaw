@@ -38,6 +38,7 @@ def load_optitrack_config() -> OptiTrackConfig:
         enabled=cfg.get("enabled", False),
         gripper_frame=cfg.get("gripper_frame", ""),
         object_frame=cfg.get("object_frame", ""),
+        object_frames=dict(cfg.get("object_frames", {})),
         base_frame=cfg.get("base_frame", ""),
         position_tolerance_m=cfg.get("position_tolerance_m", 0.03),
         lookup_timeout_s=cfg.get("lookup_timeout_s", 2.0),

@@ -148,14 +148,15 @@ def _make_service(sequence=None, raise_exc=None, tolerance_m: float = 0.03) -> t
     return svc, tf_buffer
 
 
-async def _ok_carry(timeout_s: float = 15.0) -> str:
-    return json.dumps({"status": "ok", "action": "move_arm_to_carry", "pose": "carry"})
+# O lift da verificação é ArmPoseController.move_cartesian(dz=...) (vertical; era o carry até 2026-10-13).
+async def _ok_carry(dz: float = 0.0, timeout_s: float = 15.0) -> str:
+    return json.dumps({"status": "ok", "action": "arm_move_cartesian"})
 
 
-async def _failing_carry(timeout_s: float = 15.0) -> str:
+async def _failing_carry(dz: float = 0.0, timeout_s: float = 15.0) -> str:
     return json.dumps({
-        "status": "error", "action": "move_arm_to_carry",
-        "failure_category": "planning", "error": "Falha ao mover para pose de carry",
+        "status": "error", "action": "arm_move_cartesian",
+        "failure_category": "planning", "error": "Falha ao executar arm_move_cartesian",
     })
 
 
@@ -207,7 +208,7 @@ async def test_verify_optitrack_ready_property():
 
 async def test_verify_confirms_success_on_stable_relative_transform():
     svc, tf = _make_service(sequence=[(0.10, 0.0, 0.05), (0.11, 0.0, 0.06)])
-    svc.move_arm_to_carry = _ok_carry
+    svc._arm_pose = types.SimpleNamespace(move_cartesian=_ok_carry)
     result = await svc.verify_grasp_optitrack()
     data = json.loads(result)
     assert data["status"] == "ok", result
@@ -220,7 +221,7 @@ async def test_verify_fails_when_object_did_not_follow_gripper():
     # objeto ficou parado enquanto o braço fez o carry -> translação relativa
     # muda por ~quanto o gripper se moveu
     svc, tf = _make_service(sequence=[(0.10, 0.0, 0.05), (0.10, 0.0, 0.35)])
-    svc.move_arm_to_carry = _ok_carry
+    svc._arm_pose = types.SimpleNamespace(move_cartesian=_ok_carry)
     result = await svc.verify_grasp_optitrack()
     data = json.loads(result)
     assert data["status"] == "error", result
@@ -231,7 +232,7 @@ async def test_verify_fails_when_object_did_not_follow_gripper():
 
 async def test_verify_fails_when_transform_unavailable_before_lift():
     svc, tf = _make_service(raise_exc=LookupException)
-    svc.move_arm_to_carry = _ok_carry
+    svc._arm_pose = types.SimpleNamespace(move_cartesian=_ok_carry)
     result = await svc.verify_grasp_optitrack()
     data = json.loads(result)
     assert data["status"] == "error", result
@@ -244,7 +245,7 @@ async def test_verify_fails_when_transform_lost_after_lift():
     # só uma leitura disponível (antes do lift); a segunda (depois) esgota a
     # sequência -> LookupException simula o marcador ficando ocluso durante o carry
     svc, tf = _make_service(sequence=[(0.10, 0.0, 0.05)])
-    svc.move_arm_to_carry = _ok_carry
+    svc._arm_pose = types.SimpleNamespace(move_cartesian=_ok_carry)
     result = await svc.verify_grasp_optitrack()
     data = json.loads(result)
     assert data["status"] == "error", result
@@ -255,12 +256,12 @@ async def test_verify_fails_when_transform_lost_after_lift():
 
 async def test_verify_propagates_carry_move_failure_as_is():
     svc, tf = _make_service(sequence=[(0.10, 0.0, 0.05)])
-    svc.move_arm_to_carry = _failing_carry
+    svc._arm_pose = types.SimpleNamespace(move_cartesian=_failing_carry)
     result = await svc.verify_grasp_optitrack()
     data = json.loads(result)
     assert data["status"] == "error", result
     assert data["failure_category"] == "planning"
-    assert data["action"] == "move_arm_to_carry"
+    assert data["action"] == "arm_move_cartesian"
     # só a leitura "antes" deve ter acontecido — o carry falhou antes da segunda
     assert tf.calls == 1
     print("✓ verify_grasp_optitrack: falha no carry propagada sem checar drift")
@@ -285,11 +286,11 @@ async def test_verify_never_moves_arm_when_before_lookup_fails():
     svc, tf = _make_service(raise_exc=ConnectivityException)
     calls: list[str] = []
 
-    async def _tracking_carry(timeout_s: float = 15.0) -> str:
+    async def _tracking_carry(dz: float = 0.0, timeout_s: float = 15.0) -> str:
         calls.append("move_arm_to_carry")
-        return await _ok_carry(timeout_s)
+        return await _ok_carry(dz, timeout_s)
 
-    svc.move_arm_to_carry = _tracking_carry
+    svc._arm_pose = types.SimpleNamespace(move_cartesian=_tracking_carry)
     await svc.verify_grasp_optitrack()
     assert calls == []
     print("✓ verify_grasp_optitrack: não move o braço se a leitura inicial já falhou")
@@ -352,3 +353,18 @@ async def main():
 
 if __name__ == "__main__":
     sys.exit(asyncio.run(main()))
+
+
+def test_frame_for_picks_object_frame_by_name():
+    cfg = OptiTrackConfig(enabled=True, gripper_frame="g", object_frame="",
+                          object_frames={"box": "spot_opt_box", "pipe": "spot_opt_pipe"})
+    assert cfg.ready
+    assert cfg.frame_for("white box") == "spot_opt_box"
+    assert cfg.frame_for("Blue Pipe") == "spot_opt_pipe"
+    assert cfg.frame_for("red cube") == ""
+    assert cfg.frame_for(None) == ""
+
+
+def test_frame_for_falls_back_to_object_frame():
+    cfg = OptiTrackConfig(enabled=True, gripper_frame="g", object_frame="o")
+    assert cfg.frame_for("anything") == "o"
