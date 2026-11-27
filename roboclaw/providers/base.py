@@ -115,6 +115,9 @@ class LLMProvider(ABC):
         """
         result: list[dict[str, Any]] = []
         for msg in messages:
+            if "timestamp" in msg:
+                # Local bookkeeping stamped by ContextBuilder for the session log, not an API field.
+                msg = {k: v for k, v in msg.items() if k != "timestamp"}
             content = msg.get("content")
 
             if isinstance(content, str) and not content:

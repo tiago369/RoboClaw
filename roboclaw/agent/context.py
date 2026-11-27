@@ -3,6 +3,7 @@
 import base64
 import mimetypes
 import platform
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -163,7 +164,7 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
         return [
             {"role": "system", "content": self.build_system_prompt(skill_names)},
             *history,
-            {"role": "user", "content": merged},
+            {"role": "user", "content": merged, "timestamp": datetime.now().isoformat()},
         ]
 
     def _build_user_content(self, text: str, media: list[str] | None) -> str | list[dict[str, Any]]:
@@ -197,7 +198,10 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
         *result* can be a plain string or a list of multimodal content blocks
         (OpenAI format with ``type``: ``text`` / ``image_url``).
         """
-        messages.append({"role": "tool", "tool_call_id": tool_call_id, "name": tool_name, "content": result})
+        messages.append({
+            "role": "tool", "tool_call_id": tool_call_id, "name": tool_name, "content": result,
+            "timestamp": datetime.now().isoformat(),
+        })
         return messages
 
     def add_assistant_message(
@@ -208,10 +212,14 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
         thinking_blocks: list[dict] | None = None,
     ) -> list[dict[str, Any]]:
         """Add an assistant message to the message list."""
-        messages.append(build_assistant_message(
+        msg = build_assistant_message(
             content,
             tool_calls=tool_calls,
             reasoning_content=reasoning_content,
             thinking_blocks=thinking_blocks,
-        ))
+        )
+        # Stamp at creation: _save_turn only fills in a missing timestamp, at save time, which
+        # would collapse the whole turn to one instant and lose parse/execution timing.
+        msg["timestamp"] = datetime.now().isoformat()
+        messages.append(msg)
         return messages
